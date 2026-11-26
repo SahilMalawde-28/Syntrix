@@ -8,6 +8,7 @@ import Topbar from './components/layout/Topbar';
 import Dashboard from './pages/Dashboard';
 import BackupPage from './pages/BackupPage';
 import InventoryPage from './pages/InventoryPage';
+import DeploymentsPage from './pages/DeploymentsPage';
 import Login from './pages/Login';
 
 import {
@@ -27,7 +28,7 @@ import {
   SettingsPage,
 } from './pages/DomainPages';
 
-import { supabase, getProfile } from './lib/supabase';
+import { supabase, getProfile, supabaseConfigured } from './lib/supabase';
 
 import './index.css';
 
@@ -43,7 +44,13 @@ export default function App() {
   useEffect(() => {
     let mounted = true;
 
-    // Get existing session when app starts
+    if (!supabaseConfigured) {
+      setLoading(false);
+      return () => {
+        mounted = false;
+      };
+    }
+
     supabase.auth.getSession().then(({ data, error }) => {
       if (!mounted) return;
 
@@ -55,7 +62,6 @@ export default function App() {
       setLoading(false);
     });
 
-    // Listen for login/logout/session changes
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, newSession) => {
@@ -75,6 +81,14 @@ export default function App() {
   // -----------------------------------------
   useEffect(() => {
     let mounted = true;
+
+    if (!supabaseConfigured) {
+      setProfile(null);
+      setProfileLoading(false);
+      return () => {
+        mounted = false;
+      };
+    }
 
     async function loadProfile() {
       if (!session) {
@@ -110,6 +124,30 @@ export default function App() {
       mounted = false;
     };
   }, [session]);
+
+  if (!supabaseConfigured) {
+    return (
+      <div
+        style={{
+          height: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          background: '#0c0c0d',
+          color: '#fff',
+          padding: 24,
+          textAlign: 'center',
+        }}
+      >
+        <div>
+          <h1 style={{ fontSize: 18, margin: 0 }}>Supabase configuration is required</h1>
+          <p style={{ color: 'rgba(255,255,255,0.55)', margin: '8px 0 0' }}>
+            Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Frontend/.env, then restart Vite.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   // -----------------------------------------
   // Initial authentication loading
@@ -200,6 +238,12 @@ export default function App() {
               <Route
                 path="/inventory"
                 element={<InventoryPage profile={profile} />}
+              />
+
+              {/* Software & File Deployment */}
+              <Route
+                path="/deployments"
+                element={<DeploymentsPage profile={profile} />}
               />
 
               {/* Users */}

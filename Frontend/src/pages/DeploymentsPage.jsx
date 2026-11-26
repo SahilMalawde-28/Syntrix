@@ -1,0 +1,54 @@
+// src/pages/DeploymentsPage.jsx — dedicated route: /deployments
+import React, { useCallback, useEffect, useState } from 'react';
+import PageShell from '../components/layout/PageShell';
+import { Card, Spinner } from '../components/ui';
+import DeploymentWizard from '../components/deployments/DeploymentWizard';
+import DeploymentMonitor from '../components/deployments/DeploymentMonitor';
+import { DeployIcon, Notice } from '../components/deployments/shared';
+import { fetchDevices } from '../api/deployments';
+
+const ALLOWED = ['hod', 'lab_incharge'];
+
+export default function DeploymentsPage({ profile }) {
+  const [tab, setTab] = useState('new');
+  const [devices, setDevices] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState('');
+  const [selectedJob, setSelectedJob] = useState(null);
+  const [wizardKey, setWizardKey] = useState(0);
+
+  const load = useCallback(async () => {
+    try { setDevices(await fetchDevices()); setErr(''); } catch (e) { setErr(e.message); } finally { setLoading(false); }
+  }, []);
+  useEffect(() => { load(); const t = setInterval(load, 15000); return () => clearInterval(t); }, [load]);
+
+  const allowed = profile && ALLOWED.includes(profile.role);
+  const isLabUserWithoutLab = profile?.role === 'lab_incharge' && !profile.assigned_lab;
+
+  return (
+    <PageShell title="Software & File Deployment" domain="deploy" icon={DeployIcon} color="#17c97c"
+      description="Deploy applications, patches, files and folders to the computers in your laboratory">
+      {!allowed ? (
+        <Card hover={false}><div className="card-body"><Notice tone="err">Deployments are available to the HOD and Lab In-Charge roles only.</Notice></div></Card>
+      ) : isLabUserWithoutLab ? (
+        <Notice tone="err">Your account has no assigned laboratory, so no computers can be targeted. Ask the HOD to assign one.</Notice>
+      ) : (
+        <>
+          <div className="flex gap-2" role="tablist">
+            {[['new', 'New deployment'], ['monitor', 'Deployments & progress']].map(([id, label]) => (
+              <button key={id} role="tab" aria-selected={tab === id} onClick={() => setTab(id)}
+                className={tab === id ? 'btn-accent' : 'btn-ghost'}>{label}</button>
+            ))}
+          </div>
+          {err && <Notice tone="err">Could not load the device inventory: {err}</Notice>}
+          {loading ? <div className="py-10 flex justify-center"><Spinner /></div> : tab === 'new' ? (
+            <DeploymentWizard key={wizardKey} profile={profile} devices={devices}
+              onCreated={(jobId) => { setSelectedJob(jobId); setTab('monitor'); setWizardKey((k) => k + 1); }} />
+          ) : (
+            <DeploymentMonitor devices={devices} selectedJobId={selectedJob} onSelect={setSelectedJob} />
+          )}
+        </>
+      )}
+    </PageShell>
+  );
+}

@@ -149,6 +149,19 @@ def upsert_host(hostname, mac_address, current_ip, status, os_name="Linux", grou
     rebuild_hosts_ini()
 
 
+def update_host_telemetry(hostname, cpu_percent, ram_percent, disk_percent, uptime_sec):
+    """Persist metrics collected by the telemetry playbook for one device."""
+    _client().table("devices").update(
+        {
+            "cpu_percent": cpu_percent,
+            "ram_percent": ram_percent,
+            "disk_percent": disk_percent,
+            "uptime_sec": uptime_sec,
+            "last_seen": datetime.now().astimezone().isoformat(),
+        }
+    ).eq("hostname", hostname).execute()
+
+
 # ── 3. Dynamic INI Rebuilder — reads Supabase instead of the CSV ──────────
 
 def rebuild_hosts_ini():

@@ -10,12 +10,9 @@
 // picks it up within ~3s, runs main.py, and writes output_log back. So we
 // insert, then wait for the row to reach completed/failed.
 
-import { createClient } from '@supabase/supabase-js';
+import { supabase } from '../lib/supabase';
 
-export const supabase = createClient(
-  import.meta.env.VITE_SUPABASE_URL,
-  import.meta.env.VITE_SUPABASE_ANON_KEY
-);
+export { supabase };
 
 // main.py's real argparse contract. Anything not listed here does not exist
 // as a sub-parser yet and will fail with exit code 2.

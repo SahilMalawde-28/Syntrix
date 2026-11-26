@@ -1,0 +1,69 @@
+---
+# Shared by install_windows.yml and patch_windows.yml (package_file mode).
+# Expects: dep_remote_dir, dep_remote_name, dep_local_src, dep_sha256, dep_ext,
+#          dep_args, dep_ok_codes
+- name: "[1/6] Create staging directory on target"
+  ansible.windows.win_file:
+    path: "{{ dep_remote_dir }}"
+    state: directory
+
+- name: "[2/6] Transfer package to target"
+  ansible.windows.win_copy:
+    src: "{{ dep_local_src }}"
+    dest: "{{ dep_remote_dir }}\\{{ dep_remote_name }}"
+
+- name: "[3/6] Compute SHA-256 on target"
+  ansible.windows.win_stat:
+    path: "{{ dep_remote_dir }}\\{{ dep_remote_name }}"
+    get_checksum: true
+    checksum_algorithm: sha256
+  register: dep_stat
+
+- name: "[3/6] Abort before execution if the checksum differs"
+  ansible.builtin.assert:
+    that:
+      - dep_stat.stat.exists
+      - dep_stat.stat.checksum == dep_sha256
+    fail_msg: "SHA-256 mismatch on target (expected {{ dep_sha256 }}, got {{ dep_stat.stat.checksum | default('missing') }}). Nothing was executed."
+    success_msg: "SHA-256 verified on target"
+
+- name: "[4/6] Run installer"
+  ansible.windows.win_powershell:
+    parameters:
+      Path: "{{ dep_remote_dir }}\\{{ dep_remote_name }}"
+      Extension: "{{ dep_ext }}"
+      Arguments: "{{ dep_args | default('') }}"
+    script: |
+      [CmdletBinding()]
+      param(
+        [string]$Path,
+        [string]$Extension,
+        [string]$Arguments
+      )
+      $ErrorActionPreference = 'Stop'
+      $sys = Join-Path $env:SystemRoot 'System32'
+      switch ($Extension) {
+        '.msi' { $file = Join-Path $sys 'msiexec.exe'; $argLine = ('/i "{0}" {1}' -f $Path, $Arguments).Trim() }
+        '.msp' { $file = Join-Path $sys 'msiexec.exe'; $argLine = ('/p "{0}" {1}' -f $Path, $Arguments).Trim() }
+        '.msu' { $file = Join-Path $sys 'wusa.exe';    $argLine = ('"{0}" {1}' -f $Path, $Arguments).Trim() }
+        '.exe' { $file = $Path;                         $argLine = $Arguments.Trim() }
+        default { throw "Unsupported installer type: $Extension" }
+      }
+      $sp = @{ FilePath = $file; Wait = $true; PassThru = $true; NoNewWindow = $true }
+      if ($argLine) { $sp.ArgumentList = $argLine }
+      $p = Start-Process @sp
+      $Ansible.Result = @{ exit_code = [int]$p.ExitCode }
+  register: dep_install
+  failed_when: false          # recorded below, THEN enforced, so the real exit code is always captured
+
+- name: "[5/6] Record installer output"
+  ansible.builtin.debug:
+    msg:
+      - "SYNTRIX_EXIT_CODE={{ dep_install.result.exit_code | default(-1) }}"
+      - "SYNTRIX_REBOOT_REQUIRED={{ (dep_install.result.exit_code | default(0)) in [3010, 1641] }}"
+
+- name: "[5/6] Fail the host if the installer reported an error"
+  ansible.builtin.assert:
+    that: (dep_install.result.exit_code | default(-1)) in (dep_ok_codes | default([0, 3010, 1641]))
+    fail_msg: "Installer exited with code {{ dep_install.result.exit_code | default('unknown') }} (accepted: {{ dep_ok_codes | default([0, 3010, 1641]) }}). {{ (dep_install.error | default([])) | map(attribute='exception') | join(' ') if dep_install.error is defined and dep_install.error | length > 0 else '' }}"
+    quiet: true

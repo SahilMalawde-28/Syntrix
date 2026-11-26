@@ -1,0 +1,63 @@
+---
+# Windows patching. dep_patch_mode:
+#   package_file    - install an uploaded .msu/.msp (same hardened path as install_windows)
+#   update_packages - install ONLY the listed KB ids via the Windows Update Agent
+#   update_all      - install Security/Critical/Rollup updates from the host's configured
+#                     update source (WSUS approvals are honoured); needs explicit approval.
+- name: Syntrix - patch (Windows)
+  hosts: "{{ target_hosts }}"
+  gather_facts: false
+  tasks:
+    - name: Guard - full updates need explicit approval
+      ansible.builtin.assert:
+        that:
+          - dep_patch_mode != 'update_all' or (dep_full_update_approved | default(false) | bool)
+        fail_msg: "Refusing a system-wide update without full_update_approved."
+        quiet: true
+
+    - name: Patch
+      block:
+        - name: Install uploaded patch file
+          ansible.builtin.include_tasks: tasks/win_stage_and_run_installer.yml
+          when: dep_patch_mode == 'package_file'
+
+        - name: "[1/3] Install selected updates (KB ids)"
+          ansible.windows.win_updates:
+            state: installed
+            accept_list: "{{ dep_packages }}"
+            category_names: [SecurityUpdates, CriticalUpdates, UpdateRollups, Updates, DefinitionUpdates]
+            reboot: false
+          register: dep_p_pkg
+          when: dep_patch_mode == 'update_packages'
+
+        - name: "[1/3] Install approved updates (Security / Critical / Rollups)"
+          ansible.windows.win_updates:
+            state: installed
+            category_names: [SecurityUpdates, CriticalUpdates, UpdateRollups]
+            reboot: false
+          register: dep_p_all
+          when: dep_patch_mode == 'update_all'
+
+        - name: "[2/3] Select the update result that actually ran"
+          ansible.builtin.set_fact:
+            dep_patch: >-
+              {{ [dep_p_pkg | default({}), dep_p_all | default({})] | rejectattr('skipped', 'defined') | list | first | default({}) }}
+          when: dep_patch_mode != 'package_file'
+
+        - name: "[2/3] Record patch output"
+          ansible.builtin.debug:
+            msg:
+              - "SYNTRIX_EXIT_CODE={{ dep_patch.failed_update_count | default(0) }}"
+              - "found={{ dep_patch.found_update_count | default(0) }} installed={{ dep_patch.installed_update_count | default(0) }} failed={{ dep_patch.failed_update_count | default(0) }} reboot_required={{ dep_patch.reboot_required | default(false) }}"
+          when: dep_patch_mode != 'package_file'
+      always:
+        - name: "[3/3] Remove staging directory from target"
+          ansible.windows.win_file:
+            path: "{{ dep_remote_dir }}"
+            state: absent
+          when: dep_patch_mode == 'package_file'
+
+    - name: Reboot target (explicitly requested by the administrator)
+      ansible.windows.win_reboot:
+        reboot_timeout: 900
+      when: dep_reboot_after | default(false) | bool

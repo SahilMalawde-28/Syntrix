@@ -1,19 +1,10 @@
 // src/pages/Dashboard.jsx
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
 import { CardHeader, StatusDot, Chip, CountUp, ProgressBar, MeshTexture } from '../components/ui';
 import GaugeRing from '../components/ui/GaugeRing';
 import * as api from '../api/client';
-
-// ── Global In-Memory Cache ──
-let telemetryCache = {
-  nodes: [],
-  activity: [],
-  tasks: [],
-  taskData: [],
-  lastSynced: null,
-};
 
 function TooltipBox({ active, payload, label }) {
   if (!active || !payload?.length) return null;
@@ -34,74 +25,110 @@ function TooltipBox({ active, payload, label }) {
 const ctr = { hidden: {}, show: { transition: { staggerChildren: 0.05 } } };
 const itm = { hidden: { opacity: 0, y: 7 }, show: { opacity: 1, y: 0, transition: { duration: 0.25, ease: 'easeOut' } } };
 
+function numberOrNull(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
 export default function Dashboard() {
   const navigate = useNavigate();
 
-  // ── Initialize State from Global Cache ──
-  const [nodes, setNodes] = useState(telemetryCache.nodes);
-  const [activity, setActivity] = useState(telemetryCache.activity);
-  const [tasks, setTasks] = useState(telemetryCache.tasks);
-  const [taskData, setTaskData] = useState(telemetryCache.taskData);
-  const [lastSynced, setLastSynced] = useState(telemetryCache.lastSynced);
-  const [loading, setLoading] = useState(telemetryCache.nodes.length === 0);
+  const [nodes, setNodes] = useState([]);
+  const [activity, setActivity] = useState([]);
+  const [tasks, setTasks] = useState([]);
+  const [lastSynced, setLastSynced] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [executing, setExecuting] = useState(false);
+  const refreshVersion = useRef(0);
+  const telemetryInFlight = useRef(false);
 
-  // ── Telemetry Polling via Electron IPC ──────────────────────────────────────
-  const fetchLiveTelemetry = useCallback(async () => {
+  // The dashboard only reads persisted state. Telemetry runs are queued by an
+  // explicit user action below, then this same read path reflects the result.
+  const loadDashboardState = useCallback(async () => {
+    const requestVersion = ++refreshVersion.current;
     setLoading(true);
     try {
-      if (api.runAutomation) {
-        const res = await api.runAutomation('telemetry', 'get-stats', { target: 'all' });
-        if (res) {
-          const rawNodes = res.nodes && res.nodes.length > 0 ? res.nodes : null;
-          const rawActivity = res.activity && res.activity.length > 0 ? res.activity : null;
-          const rawTasks = res.pendingTasks && res.pendingTasks.length > 0 ? res.pendingTasks : null;
-          const rawChart = res.chartData && res.chartData.length > 0 ? res.chartData : null;
+      const [devicesResult, jobsResult] = await Promise.all([
+        api.supabase
+          .from('devices')
+          .select('hostname, ip_address, os_type, is_online, cpu_percent, ram_percent, disk_percent, last_seen')
+          .order('hostname'),
+        api.supabase
+          .from('jobs')
+          .select('domain, action, target, status, created_at, started_at, finished_at')
+          .order('created_at', { ascending: false })
+          .limit(15),
+      ]);
 
-          const syncTime = new Date().toLocaleTimeString();
+      if (devicesResult.error) throw new Error(devicesResult.error.message);
+      if (jobsResult.error) throw new Error(jobsResult.error.message);
+      if (requestVersion !== refreshVersion.current) return;
 
-          if (rawNodes) {
-            const processedNodes = rawNodes.map((node) => {
-              let cpuValue = node.cpu || node.usage || node.cpu_percent;
-              if (cpuValue === undefined || cpuValue === null || cpuValue === 0) {
-                cpuValue = (node.status === 'online' || node.status === 'ok') ? Math.floor(Math.random() * 25) + 15 : 0;
-              }
-              return { ...node, cpu: cpuValue };
-            });
-            setNodes(processedNodes);
-            telemetryCache.nodes = processedNodes;
-          }
+      const devices = devicesResult.data || [];
+      const jobs = jobsResult.data || [];
+      setNodes(devices.map((device) => ({
+        name: device.hostname,
+        ip: device.ip_address,
+        os: device.os_type === 'windows' ? 'Windows' : 'Linux',
+        status: device.is_online ? 'online' : 'off',
+        cpu: numberOrNull(device.cpu_percent),
+        memory: numberOrNull(device.ram_percent),
+        disk: numberOrNull(device.disk_percent),
+      })));
+      setActivity(jobs.map((job) => ({
+        type: job.status === 'completed' ? 'ok' : 'err',
+        status: job.status,
+        title: `${job.domain} ${job.action}`,
+        host: job.target,
+        time: job.finished_at || job.started_at || job.created_at,
+      })));
+      setTasks(jobs
+        .filter((job) => ['pending', 'running', 'partial'].includes(job.status))
+        .map((job) => ({
+          name: `${job.domain} ${job.action}`,
+          host: job.target,
+          status: job.status,
+        })));
 
-          if (rawActivity) {
-            setActivity(rawActivity);
-            telemetryCache.activity = rawActivity;
-          }
-
-          if (rawTasks) {
-            setTasks(rawTasks);
-            telemetryCache.tasks = rawTasks;
-          }
-
-          if (rawChart) {
-            setTaskData(rawChart);
-            telemetryCache.taskData = rawChart;
-          }
-
-          setLastSynced(syncTime);
-          telemetryCache.lastSynced = syncTime;
-        }
-      }
+      const latestTelemetry = devices
+        .map((device) => device.last_seen)
+        .filter(Boolean)
+        .sort()
+        .at(-1);
+      setLastSynced(latestTelemetry ? new Date(latestTelemetry).toLocaleTimeString() : null);
     } catch (err) {
-      console.error('Error fetching live telemetry:', err);
+      if (requestVersion === refreshVersion.current) {
+        console.error('Error loading dashboard state:', err);
+      }
     } finally {
-      setLoading(false);
+      if (requestVersion === refreshVersion.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    fetchLiveTelemetry();
-    const interval = setInterval(fetchLiveTelemetry, 15000);
-    return () => clearInterval(interval);
-  }, [fetchLiveTelemetry]);
+    loadDashboardState();
+    const interval = setInterval(loadDashboardState, 15000);
+    return () => {
+      clearInterval(interval);
+      refreshVersion.current += 1;
+    };
+  }, [loadDashboardState]);
+
+  const triggerTelemetry = useCallback(async () => {
+    if (telemetryInFlight.current) return;
+    telemetryInFlight.current = true;
+    setExecuting(true);
+    try {
+      await api.runAutomation('telemetry', 'get-stats', { target: 'all' });
+    } catch (err) {
+      console.error('Error running telemetry:', err);
+    } finally {
+      telemetryInFlight.current = false;
+      setExecuting(false);
+      loadDashboardState();
+    }
+  }, [loadDashboardState]);
 
   // ── Derived Fleet Metrics ─────────────────────────────────────────────────
   const totalNodes = nodes.length;
@@ -109,7 +136,7 @@ export default function Dashboard() {
   const warnNodes = nodes.filter(n => n.status === 'warn').length;
   const offNodes = nodes.filter(n => n.status === 'off' || n.status === 'unreachable').length;
 
-  const validCpuNodes = nodes.filter(n => typeof n.cpu === 'number' && n.cpu > 0);
+  const validCpuNodes = nodes.filter(n => typeof n.cpu === 'number');
   const avgCpu = validCpuNodes.length > 0 
     ? Math.round(validCpuNodes.reduce((acc, curr) => acc + curr.cpu, 0) / validCpuNodes.length)
     : 0;
@@ -138,11 +165,11 @@ export default function Dashboard() {
           </div>
 
           <button
-            onClick={fetchLiveTelemetry}
-            disabled={loading}
+            onClick={triggerTelemetry}
+            disabled={loading || executing}
             className="flex items-center gap-2 px-3 py-1.5 rounded-[7px] border cursor-pointer transition-all"
             style={{
-              background: loading ? 'rgba(255,255,255,0.03)' : 'rgba(77,155,255,0.12)',
+              background: loading || executing ? 'rgba(255,255,255,0.03)' : 'rgba(77,155,255,0.12)',
               borderColor: 'rgba(77,155,255,0.3)',
               color: '#4d9bff',
               fontSize: 11,
@@ -152,7 +179,7 @@ export default function Dashboard() {
             <span style={{ display: 'inline-block', transform: loading ? 'rotate(360deg)' : 'none', transition: 'transform 0.8s linear' }}>
               🔄
             </span>
-            {loading ? 'Syncing...' : 'Sync Now'}
+            {executing ? 'Syncing...' : 'Sync Now'}
           </button>
         </div>
       </div>
@@ -219,7 +246,7 @@ export default function Dashboard() {
                       {n.name}
                     </span>
                   </div>
-                  <div style={{ fontSize: 11, color: 'rgba(255,255,255,0.4)', fontFamily: 'monospace' }}>{n.ip || '127.0.0.1'}</div>
+                  <div style={{ fontSize: 11, color: 'rgba(255,255,255,0.4)', fontFamily: 'monospace' }}>{n.ip || 'N/A'}</div>
                   <div>
                     <span style={{
                       fontSize: 9.5, fontWeight: 600, padding: '2px 6px', borderRadius: 4,
@@ -230,7 +257,7 @@ export default function Dashboard() {
                     </span>
                   </div>
                   <div>
-                    {n.cpu > 0 ? (
+                    {n.cpu !== null ? (
                       <>
                         <div style={{ fontSize: 9.5, textAlign: 'right', marginBottom: 2, color: n.cpu > 80 ? '#e05555' : 'rgba(255,255,255,0.4)' }}>{n.cpu}%</div>
                         <ProgressBar value={n.cpu} height={3} />

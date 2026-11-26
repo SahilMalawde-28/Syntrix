@@ -1,0 +1,127 @@
+---
+# Post-deployment verification, run by the controller after a successful deploy.
+#   application/patch : package/registry/hotfix detection using dep_verify_name
+#                       (skipped, and reported as such, when no name was supplied)
+#   file              : SHA-256 of the deployed file on the target
+#   folder            : SHA-256 of EVERY manifest file on the target
+# A failed verification fails the host: "installed" is never claimed on faith.
+- name: Syntrix - verify deployment
+  hosts: "{{ target_hosts }}"
+  gather_facts: false
+  tasks:
+    # ============================== Linux ==============================
+    - name: Verify on Linux
+      when: dep_target_os == 'linux'
+      become: true
+      block:
+        - name: "[1/2] Verify file checksum"
+          ansible.builtin.stat:
+            path: "{{ dep_dest_path }}"
+            get_checksum: true
+            checksum_algorithm: sha256
+          register: dep_v_file
+          when: dep_type == 'file' and not (dep_skipped_existing | default(false) | bool)
+
+        - name: "[2/2] Assert file checksum"
+          ansible.builtin.assert:
+            that:
+              - dep_v_file.stat.exists
+              - dep_v_file.stat.checksum == dep_sha256
+            fail_msg: "Deployed file checksum does not match the uploaded artifact"
+            quiet: true
+          when: dep_type == 'file' and not (dep_skipped_existing | default(false) | bool)
+
+        - name: "[1/2] Verify every folder file checksum"
+          ansible.builtin.command:
+            argv: [sha256sum, --check, --quiet, "-"]
+            chdir: "{{ dep_dest_dir }}"
+            stdin: "{% for e in dep_manifest_check %}{{ e.sha256 }}  {{ e.path }}\n{% endfor %}"
+          changed_when: false
+          when: dep_type == 'folder'
+
+        - name: "[1/2] Gather installed packages"
+          ansible.builtin.package_facts:
+            manager: auto
+          when: dep_type in ['application', 'patch'] and (dep_verify_names | default([]) | length) > 0
+
+        - name: "[2/2] Assert packages are installed"
+          ansible.builtin.assert:
+            that: (dep_verify_names | difference(ansible_facts.packages.keys() | list)) | length == 0
+            fail_msg: "Not installed on this host after deployment: {{ dep_verify_names | difference(ansible_facts.packages.keys() | list) | join(', ') }} (an upgrade-only update never installs new packages)"
+            quiet: true
+          when: dep_type in ['application', 'patch'] and (dep_verify_names | default([]) | length) > 0
+
+        - name: "[2/2] Assert AppImage present and executable"
+          ansible.builtin.stat:
+            path: "{{ dep_appimage_dest }}"
+          register: dep_v_ai
+          failed_when: dep_ext | default('') == '.appimage' and not (dep_v_ai.stat.exists and dep_v_ai.stat.executable)
+          when: dep_type == 'application' and dep_ext | default('') == '.appimage'
+
+        - name: Report
+          ansible.builtin.debug:
+            msg: "SYNTRIX_VERIFY={{ 'skipped' if (dep_type in ['application','patch'] and (dep_verify_names | default([]) | length) == 0 and dep_ext | default('') != '.appimage') else 'ok' }}"
+
+    # ============================== Windows ==============================
+    - name: Verify on Windows
+      when: dep_target_os == 'windows'
+      block:
+        - name: "[1/2] Verify file checksum"
+          ansible.windows.win_stat:
+            path: "{{ dep_dest_path }}"
+            get_checksum: true
+            checksum_algorithm: sha256
+          register: dep_v_file
+          when: dep_type == 'file' and not (dep_skipped_existing | default(false) | bool)
+
+        - name: "[2/2] Assert file checksum"
+          ansible.builtin.assert:
+            that:
+              - dep_v_file.stat.exists
+              - dep_v_file.stat.checksum == dep_sha256
+            fail_msg: "Deployed file checksum does not match the uploaded artifact"
+            quiet: true
+          when: dep_type == 'file' and not (dep_skipped_existing | default(false) | bool)
+
+        - name: "[1/2] Verify every folder file checksum"
+          ansible.windows.win_powershell:
+            parameters:
+              Root: "{{ dep_dest_dir }}"
+              ManifestJson: "{{ dep_manifest_check | to_json }}"
+            script: |
+              param([string]$Root, [string]$ManifestJson)
+              $ErrorActionPreference = 'Stop'
+              $bad = @()
+              foreach ($e in ($ManifestJson | ConvertFrom-Json)) {
+                $p = Join-Path $Root ($e.path -replace '/', [string][IO.Path]::DirectorySeparatorChar)
+                if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $bad += "missing: $($e.path)"; continue }
+                $h = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLower()
+                if ($h -ne $e.sha256) { $bad += "checksum mismatch: $($e.path)" }
+              }
+              if ($bad.Count -gt 0) { $Ansible.Failed = $true; $Ansible.Result = @{ problems = $bad } }
+              else { $Ansible.Result = @{ verified = @($ManifestJson | ConvertFrom-Json).Count } }
+          when: dep_type == 'folder'
+
+        - name: "[1/2] Detect installed application / hotfix"
+          ansible.windows.win_powershell:
+            parameters:
+              Names: "{{ dep_verify_names | default([]) }}"
+            script: |
+              param([string[]]$Names)
+              $ErrorActionPreference = 'Stop'
+              $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                      'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+              $apps = Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object DisplayName
+              $missing = @()
+              foreach ($n in $Names) {
+                if ($n -match '^KB\d+$') {
+                  if (-not (Get-HotFix -Id $n -ErrorAction SilentlyContinue)) { $missing += $n }
+                } elseif (-not ($apps | Where-Object { $_.DisplayName -like "*$n*" })) { $missing += $n }
+              }
+              if ($missing.Count -gt 0) { $Ansible.Failed = $true; $Ansible.Result = @{ not_found = $missing } }
+              else { $Ansible.Result = @{ found = $Names } }
+          when: dep_type in ['application', 'patch'] and (dep_verify_names | default([]) | length) > 0
+
+        - name: Report
+          ansible.builtin.debug:
+            msg: "SYNTRIX_VERIFY={{ 'skipped' if (dep_type in ['application','patch'] and (dep_verify_names | default([]) | length) == 0) else 'ok' }}"

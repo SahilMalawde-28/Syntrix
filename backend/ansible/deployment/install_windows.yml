@@ -1,0 +1,22 @@
+---
+# Deploy an application installer to Windows hosts over WinRM.
+#   .exe / .msi / .msu / .msp -> run with the supplied silent switches,
+#   installer exit code captured, staging directory purged in `always`.
+- name: Syntrix - install application (Windows)
+  hosts: "{{ target_hosts }}"
+  gather_facts: false
+  tasks:
+    - name: Deploy
+      block:
+        - name: Stage, verify and run installer
+          ansible.builtin.include_tasks: tasks/win_stage_and_run_installer.yml
+      always:
+        - name: "[6/6] Remove staging directory from target"
+          ansible.windows.win_file:
+            path: "{{ dep_remote_dir }}"
+            state: absent
+
+    - name: Reboot target (explicitly requested by the administrator)
+      ansible.windows.win_reboot:
+        reboot_timeout: 900
+      when: dep_reboot_after | default(false) | bool

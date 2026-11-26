@@ -1,0 +1,104 @@
+---
+# Shared by install_linux.yml and patch_linux.yml (package_file mode).
+# Expects (all supplied by the controller):
+#   dep_remote_dir, dep_remote_name, dep_local_src, dep_sha256, dep_ext,
+#   dep_args_list, dep_allow_script, dep_appimage_dest
+- name: "[1/6] Create private staging directory on target"
+  ansible.builtin.file:
+    path: "{{ dep_remote_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: "[2/6] Transfer package to target"
+  ansible.builtin.copy:
+    src: "{{ dep_local_src }}"
+    dest: "{{ dep_remote_dir }}/{{ dep_remote_name }}"
+    mode: "0600"
+
+- name: "[3/6] Compute SHA-256 on target"
+  ansible.builtin.stat:
+    path: "{{ dep_remote_dir }}/{{ dep_remote_name }}"
+    get_checksum: true
+    checksum_algorithm: sha256
+  register: dep_stat
+
+- name: "[3/6] Abort before execution if the checksum differs"
+  ansible.builtin.assert:
+    that:
+      - dep_stat.stat.exists
+      - dep_stat.stat.checksum == dep_sha256
+    fail_msg: "SHA-256 mismatch on target (expected {{ dep_sha256 }}, got {{ dep_stat.stat.checksum | default('missing') }}). Nothing was executed."
+    success_msg: "SHA-256 verified on target"
+
+- name: "[4/6] Install .deb package"
+  ansible.builtin.apt:
+    deb: "{{ dep_remote_dir }}/{{ dep_remote_name }}"
+    state: present
+  register: dep_r_deb
+  when: dep_ext == '.deb'
+
+- name: "[4/6] Install .rpm package (dnf)"
+  ansible.builtin.dnf:
+    name: "{{ dep_remote_dir }}/{{ dep_remote_name }}"
+    state: present
+  register: dep_r_dnf
+  when: dep_ext == '.rpm' and ansible_pkg_mgr in ['dnf', 'dnf5']
+
+- name: "[4/6] Install .rpm package (yum)"
+  ansible.builtin.yum:
+    name: "{{ dep_remote_dir }}/{{ dep_remote_name }}"
+    state: present
+  register: dep_r_yum
+  when: dep_ext == '.rpm' and ansible_pkg_mgr not in ['dnf', 'dnf5']
+
+- name: "[4/6] Run installer script (argv, no shell)"
+  ansible.builtin.command:
+    argv: "{{ ['/bin/sh', dep_remote_dir + '/' + dep_remote_name] + (dep_args_list | default([])) }}"
+  register: dep_r_sh
+  changed_when: true
+  failed_when: false          # recorded below, THEN enforced, so the real exit code is always captured
+  when: dep_ext == '.sh' and (dep_allow_script | default(false) | bool)
+
+- name: "[4/6] Create AppImage directory"
+  ansible.builtin.file:
+    path: "{{ dep_appimage_dest | dirname }}"
+    state: directory
+    mode: "0755"
+  when: dep_ext == '.appimage'
+
+- name: "[4/6] Install AppImage (copied, not executed)"
+  ansible.builtin.copy:
+    src: "{{ dep_remote_dir }}/{{ dep_remote_name }}"
+    dest: "{{ dep_appimage_dest }}"
+    remote_src: true
+    mode: "0755"
+  register: dep_r_ai
+  when: dep_ext == '.appimage'
+
+# `register` is ALSO written by skipped tasks, so each branch has its own variable and we
+# pick the one that actually ran. Never read a shared name after conditional tasks.
+- name: "[5/6] Select the installer result that actually ran"
+  ansible.builtin.set_fact:
+    dep_install: >-
+      {{ [dep_r_deb | default({}), dep_r_dnf | default({}), dep_r_yum | default({}),
+          dep_r_sh | default({}), dep_r_ai | default({})]
+         | rejectattr('skipped', 'defined') | list | first | default({}) }}
+
+- name: "[5/6] Fail if nothing was installed"
+  ansible.builtin.assert:
+    that: dep_install | length > 0
+    fail_msg: "No installer branch ran for {{ dep_ext }} (script execution not authorised, or unsupported type)."
+    quiet: true
+
+- name: "[5/6] Record installer output"
+  ansible.builtin.debug:
+    msg:
+      - "SYNTRIX_EXIT_CODE={{ dep_install.rc | default(0) }}"
+      - "stdout: {{ (dep_install.stdout_lines | default([])) | join(' | ') }}"
+      - "stderr: {{ (dep_install.stderr_lines | default([])) | join(' | ') }}"
+
+- name: "[5/6] Fail the host if the installer reported an error"
+  ansible.builtin.assert:
+    that: (dep_install.rc | default(0)) == 0
+    fail_msg: "Installer exited with code {{ dep_install.rc | default('unknown') }}: {{ (dep_install.stderr_lines | default([])) | join(' | ') }}"
+    quiet: true

@@ -36,3 +36,63 @@
       debug:
         var: windows_uptime.stdout
       when: ansible_os_family == "Windows"
+
+    - name: Collect telemetry metrics (Linux)
+      shell: |
+        python3 - <<'PY'
+        import os
+        import time
+
+        def cpu_snapshot():
+            values = [int(value) for value in open('/proc/stat').readline().split()[1:]]
+            idle = values[3] + values[4]
+            return idle, sum(values)
+
+        idle_before, total_before = cpu_snapshot()
+        time.sleep(0.2)
+        idle_after, total_after = cpu_snapshot()
+        total_delta = total_after - total_before
+        cpu = 0.0 if total_delta <= 0 else 100 * (1 - (idle_after - idle_before) / total_delta)
+
+        memory = {}
+        for line in open('/proc/meminfo'):
+            key, value, *_ = line.split()
+            memory[key.rstrip(':')] = int(value)
+        ram = 100 * (1 - memory['MemAvailable'] / memory['MemTotal'])
+
+        stat = os.statvfs('/')
+        disk = 100 * (1 - stat.f_bavail / stat.f_blocks)
+        uptime = int(float(open('/proc/uptime').read().split()[0]))
+        print(f'cpu={cpu:.2f} ram={ram:.2f} disk={disk:.2f} uptime={uptime}')
+        PY
+      register: linux_telemetry
+      changed_when: false
+      when: ansible_os_family != "Windows"
+
+    - name: Collect telemetry metrics (Windows)
+      win_shell: |
+        $os = Get-CimInstance Win32_OperatingSystem
+        $processors = @(Get-CimInstance Win32_Processor)
+        $cpu = if ($processors.Count) {
+          ($processors | Measure-Object -Property LoadPercentage -Average).Average
+        } else { 0 }
+        $ram = 100 * (1 - ($os.FreePhysicalMemory / $os.TotalVisibleMemorySize))
+        $drives = @(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Where-Object { $_.Size -gt 0 })
+        $totalDisk = ($drives | Measure-Object -Property Size -Sum).Sum
+        $freeDisk = ($drives | Measure-Object -Property FreeSpace -Sum).Sum
+        $disk = if ($totalDisk) { 100 * (1 - ($freeDisk / $totalDisk)) } else { 0 }
+        $uptime = [math]::Round(((Get-Date) - $os.LastBootUpTime).TotalSeconds)
+        Write-Output ("cpu={0:F2} ram={1:F2} disk={2:F2} uptime={3:F0}" -f $cpu, $ram, $disk, $uptime)
+      register: windows_telemetry
+      changed_when: false
+      when: ansible_os_family == "Windows"
+
+    - name: Publish Linux telemetry marker
+      debug:
+        msg: "SYNTRIX_TELEMETRY host={{ inventory_hostname }} {{ linux_telemetry.stdout }}"
+      when: ansible_os_family != "Windows"
+
+    - name: Publish Windows telemetry marker
+      debug:
+        msg: "SYNTRIX_TELEMETRY host={{ inventory_hostname }} {{ windows_telemetry.stdout }}"
+      when: ansible_os_family == "Windows"

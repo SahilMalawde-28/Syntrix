@@ -1,0 +1,110 @@
+---
+# Recursively copy a staged folder (structure preserved) to Linux or Windows hosts.
+#   dep_merge=true   : merge into an existing directory (unrelated files untouched)
+#   dep_merge=false  : destination must be absent or empty, otherwise the host FAILS
+#                      (nothing is deleted - there is deliberately no "replace/clean" mode)
+#   dep_overwrite    : replace files that already exist (otherwise they are left alone)
+- name: Syntrix - deploy folder
+  hosts: "{{ target_hosts }}"
+  gather_facts: false
+  tasks:
+    # ------------------------------- Linux -------------------------------
+    - name: Deploy to Linux
+      when: dep_target_os == 'linux'
+      become: true
+      block:
+        - name: "[1/5] Inspect destination"
+          ansible.builtin.stat:
+            path: "{{ dep_dest_dir }}"
+          register: dep_dest_stat
+
+        - name: "[1/5] List existing destination content"
+          ansible.builtin.find:
+            paths: "{{ dep_dest_dir }}"
+            file_type: any
+            hidden: true
+            recurse: false
+          register: dep_existing
+          when: dep_dest_stat.stat.exists and dep_dest_stat.stat.isdir
+
+        - name: "[2/5] Enforce merge policy"
+          ansible.builtin.assert:
+            that:
+              - not (dep_dest_stat.stat.exists and not dep_dest_stat.stat.isdir)
+              - (dep_merge | bool) or (dep_existing.matched | default(0)) == 0
+            fail_msg: "Destination {{ dep_dest_dir }} exists and is not empty (or is not a directory); merge is disabled. Nothing was copied."
+            quiet: true
+
+        - name: "[3/5] Ensure destination directory exists"
+          ansible.builtin.file:
+            path: "{{ dep_dest_dir }}"
+            state: directory
+            mode: "{{ dep_dir_mode | default('0755') }}"
+
+        - name: "[4/5] Copy folder (recursive)"
+          ansible.builtin.copy:
+            src: "{{ dep_local_src_dir }}/"
+            dest: "{{ dep_dest_dir }}/"
+            force: "{{ dep_overwrite | bool }}"
+            mode: "{{ dep_file_mode | default(omit) }}"
+            directory_mode: "{{ dep_dir_mode | default(omit) }}"
+          register: dep_copy
+
+        - name: "[5/5] Report"
+          ansible.builtin.debug:
+            msg:
+              - "SYNTRIX_STATUS=copied"
+              - "SYNTRIX_EXIT_CODE=0"
+              - "changed={{ dep_copy.changed | default(false) }}"
+
+    # ------------------------------ Windows ------------------------------
+    - name: Deploy to Windows
+      when: dep_target_os == 'windows'
+      block:
+        - name: "[1/5] Inspect destination"
+          ansible.windows.win_stat:
+            path: "{{ dep_dest_dir }}"
+          register: dep_dest_stat
+
+        - name: "[1/5] List existing destination content"
+          ansible.windows.win_find:
+            paths: "{{ dep_dest_dir }}"
+            file_type: directory
+            recurse: false
+          register: dep_existing_dirs
+          when: dep_dest_stat.stat.exists and dep_dest_stat.stat.isdir
+
+        - name: "[1/5] List existing destination files"
+          ansible.windows.win_find:
+            paths: "{{ dep_dest_dir }}"
+            file_type: file
+            recurse: false
+          register: dep_existing_files
+          when: dep_dest_stat.stat.exists and dep_dest_stat.stat.isdir
+
+        - name: "[2/5] Enforce merge policy"
+          ansible.builtin.assert:
+            that:
+              - not (dep_dest_stat.stat.exists and not dep_dest_stat.stat.isdir)
+              - (dep_merge | bool) or ((dep_existing_dirs.matched | default(0)) + (dep_existing_files.matched | default(0))) == 0
+            fail_msg: "Destination {{ dep_dest_dir }} exists and is not empty (or is not a directory); merge is disabled. Nothing was copied."
+            quiet: true
+
+        - name: "[3/5] Ensure destination directory exists"
+          ansible.windows.win_file:
+            path: "{{ dep_dest_dir }}"
+            state: directory
+
+        - name: "[4/5] Copy folder (recursive)"
+          ansible.windows.win_copy:
+            src: "{{ dep_local_src_dir }}/"
+            dest: "{{ dep_dest_dir }}\\"
+            force: "{{ dep_overwrite | bool }}"
+          register: dep_copy
+
+        - name: "[5/5] Report"
+          ansible.builtin.debug:
+            msg:
+              - "SYNTRIX_STATUS=copied"
+              - "SYNTRIX_EXIT_CODE=0"
+              - "changed={{ dep_copy.changed | default(false) }}"

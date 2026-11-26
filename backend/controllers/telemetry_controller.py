@@ -12,7 +12,8 @@ from utils.csv_store import (
     read_stored_hosts,
     log_telemetry_event,
     read_recent_telemetry,
-    rebuild_hosts_ini
+    rebuild_hosts_ini,
+    update_host_telemetry,
 )
 
 warnings.filterwarnings("ignore", message=".*urllib3.*match a supported version.*")
@@ -55,8 +56,8 @@ def run_monitoring_primitive(primitive_name, target="all", extra_vars=None):
 
 def parse_and_sync_inventory(raw_output):
     """
-    Parses Ansible stdout and syncs status changes directly into hosts_inventory.csv,
-    then updates hosts.ini to exclude offline nodes.
+    Parse Ansible stdout and sync reachable state and collected metrics into
+    the database-backed device registry.
     """
     nodes = []
     recap_pattern = re.compile(r'([\w\.\-]+)\s*:\s*ok=(\d+)\s*changed=(\d+)\s*unreachable=(\d+)\s*failed=(\d+)')
@@ -100,10 +101,30 @@ def parse_and_sync_inventory(raw_output):
                 "ip": current_ip,
                 "os": cached_host.get("os", "Linux"),
                 "status": status,
-                "cpu": 0,
-                "memory": 0,
-                "disk": 0
+                "cpu": None,
+                "memory": None,
+                "disk": None,
             })
+
+    telemetry_pattern = re.compile(
+        r"SYNTRIX_TELEMETRY\s+host=(?P<host>[^\s\"]+)\s+"
+        r"cpu=(?P<cpu>\d+(?:[\.,]\d+)?)\s+"
+        r"ram=(?P<ram>\d+(?:[\.,]\d+)?)\s+"
+        r"disk=(?P<disk>\d+(?:[\.,]\d+)?)\s+"
+        r"uptime=(?P<uptime>\d+)"
+    )
+    for match in telemetry_pattern.finditer(raw_output):
+        metrics = match.groupdict()
+        hostname = metrics["host"]
+        cpu = float(metrics["cpu"].replace(",", "."))
+        ram = float(metrics["ram"].replace(",", "."))
+        disk = float(metrics["disk"].replace(",", "."))
+        uptime = int(metrics["uptime"])
+        update_host_telemetry(hostname, cpu, ram, disk, uptime)
+
+        node = next((item for item in nodes if item["name"] == hostname), None)
+        if node:
+            node.update({"cpu": cpu, "memory": ram, "disk": disk})
 
     # Include offline/unseen nodes in returned dashboard JSON state without executing against them
     for hostname, host_data in stored_hosts.items():
@@ -113,9 +134,9 @@ def parse_and_sync_inventory(raw_output):
                 "ip": host_data.get("ip", "0.0.0.0"),
                 "os": host_data.get("os", "Linux"),
                 "status": host_data.get("status", "off"),
-                "cpu": 0,
-                "memory": 0,
-                "disk": 0
+                "cpu": None,
+                "memory": None,
+                "disk": None,
             })
 
     # Sync hosts.ini structure with current active nodes
@@ -157,7 +178,7 @@ def run_telemetry_cli(args):
                     "ip": h["ip"],
                     "os": h.get("os", "Linux"),
                     "status": h["status"],
-                    "cpu": 0, "memory": 0, "disk": 0
+                    "cpu": None, "memory": None, "disk": None,
                 } for h in stored
             ]
 
@@ -176,11 +197,7 @@ def run_telemetry_cli(args):
                 }
                 for h in reversed(history)
             ],
-            "pendingTasks": [
-                {"name": "health_check.yml", "host": target, "status": "ok" if health_res["success"] else "warn"},
-                {"name": "check_disk.yml", "host": target, "status": "ok"},
-                {"name": "process_monitor.yml", "host": target, "status": "ok"}
-            ],
+            "pendingTasks": [],
             "chartData": get_real_chart_data()
         }
 

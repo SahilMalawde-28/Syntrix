@@ -1,0 +1,78 @@
+---
+# Copy ONE file to Linux (SSH) or Windows (WinRM) hosts using native modules.
+# dep_overwrite=false : an existing destination file is left untouched and the
+#                       host is reported as 'skipped' (SYNTRIX_STATUS=skipped_existing).
+# dep_file_mode       : optional octal mode (Linux). Browser uploads carry no POSIX
+#                       metadata, so modes are explicit, never "preserved".
+- name: Syntrix - deploy file
+  hosts: "{{ target_hosts }}"
+  gather_facts: false
+  tasks:
+    # ------------------------------- Linux -------------------------------
+    - name: Deploy to Linux
+      when: dep_target_os == 'linux'
+      become: true
+      block:
+        - name: "[1/4] Inspect destination"
+          ansible.builtin.stat:
+            path: "{{ dep_dest_path }}"
+          register: dep_dest_stat
+
+        - name: "[1/4] Refuse to replace a directory"
+          ansible.builtin.assert:
+            that: not (dep_dest_stat.stat.exists and dep_dest_stat.stat.isdir)
+            fail_msg: "{{ dep_dest_path }} is an existing directory"
+            quiet: true
+
+        - name: "[2/4] Ensure destination directory exists"
+          ansible.builtin.file:
+            path: "{{ dep_dest_dir }}"
+            state: directory
+            mode: "0755"
+
+        - name: "[3/4] Copy file"
+          ansible.builtin.copy:
+            src: "{{ dep_local_src }}"
+            dest: "{{ dep_dest_path }}"
+            force: "{{ dep_overwrite | bool }}"
+            mode: "{{ dep_file_mode | default(omit) }}"
+          register: dep_copy
+
+        - name: "[4/4] Report"
+          ansible.builtin.debug:
+            msg:
+              - "SYNTRIX_STATUS={{ 'skipped_existing' if (dep_dest_stat.stat.exists and not (dep_overwrite | bool)) else 'copied' }}"
+              - "SYNTRIX_EXIT_CODE=0"
+
+    # ------------------------------ Windows ------------------------------
+    - name: Deploy to Windows
+      when: dep_target_os == 'windows'
+      block:
+        - name: "[1/4] Inspect destination"
+          ansible.windows.win_stat:
+            path: "{{ dep_dest_path }}"
+          register: dep_dest_stat
+
+        - name: "[1/4] Refuse to replace a directory"
+          ansible.builtin.assert:
+            that: not (dep_dest_stat.stat.exists and dep_dest_stat.stat.isdir)
+            fail_msg: "{{ dep_dest_path }} is an existing directory"
+            quiet: true
+
+        - name: "[2/4] Ensure destination directory exists"
+          ansible.windows.win_file:
+            path: "{{ dep_dest_dir }}"
+            state: directory
+
+        - name: "[3/4] Copy file"
+          ansible.windows.win_copy:
+            src: "{{ dep_local_src }}"
+            dest: "{{ dep_dest_path }}"
+            force: "{{ dep_overwrite | bool }}"
+          register: dep_copy
+
+        - name: "[4/4] Report"
+          ansible.builtin.debug:
+            msg:
+              - "SYNTRIX_STATUS={{ 'skipped_existing' if (dep_dest_stat.stat.exists and not (dep_overwrite | bool)) else 'copied' }}"
+              - "SYNTRIX_EXIT_CODE=0"

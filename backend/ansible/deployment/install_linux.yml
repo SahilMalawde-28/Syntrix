@@ -1,0 +1,32 @@
+---
+# Deploy an application package to Linux hosts over SSH.
+#   .deb -> apt (dependency-aware)      .rpm -> dnf/yum
+#   .sh  -> /bin/sh <script> <args...> (ONLY with explicit allow_script_execution)
+#   .AppImage -> copied into place with mode 0755 (never executed)
+# The remote staging directory is removed in `always`, success or failure.
+- name: Syntrix - install application (Linux)
+  hosts: "{{ target_hosts }}"
+  gather_facts: true
+  become: true
+  tasks:
+    - name: Guard - scripts only run with explicit administrator authorisation
+      ansible.builtin.assert:
+        that:
+          - dep_ext != '.sh' or (dep_allow_script | default(false) | bool)
+        fail_msg: "Refusing to execute a shell script without allow_script_execution."
+        quiet: true
+
+    - name: Deploy
+      block:
+        - name: Stage, verify and install
+          ansible.builtin.include_tasks: tasks/linux_stage_and_install.yml
+      always:
+        - name: "[6/6] Remove staging directory from target"
+          ansible.builtin.file:
+            path: "{{ dep_remote_dir }}"
+            state: absent
+
+    - name: Reboot target (explicitly requested by the administrator)
+      ansible.builtin.reboot:
+        reboot_timeout: 900
+      when: dep_reboot_after | default(false) | bool

@@ -1,0 +1,100 @@
+---
+# Linux patching. dep_patch_mode:
+#   package_file    - install an uploaded .deb/.rpm (same hardened path as install_linux)
+#   update_packages - upgrade ONLY the listed, already-installed packages
+#   update_all      - distribution-wide upgrade; the controller refuses to start
+#                     this unless the administrator explicitly approved it.
+- name: Syntrix - patch (Linux)
+  hosts: "{{ target_hosts }}"
+  gather_facts: true
+  become: true
+  tasks:
+    - name: Guard - full upgrades need explicit approval
+      ansible.builtin.assert:
+        that:
+          - dep_patch_mode != 'update_all' or (dep_full_update_approved | default(false) | bool)
+        fail_msg: "Refusing a system-wide update without full_update_approved."
+        quiet: true
+
+    - name: Patch
+      block:
+        - name: Install uploaded package file
+          ansible.builtin.include_tasks: tasks/linux_stage_and_install.yml
+          when: dep_patch_mode == 'package_file'
+
+        - name: "[1/4] Refresh package metadata (apt)"
+          ansible.builtin.apt:
+            update_cache: true
+            cache_valid_time: 0
+          when: dep_patch_mode != 'package_file' and ansible_os_family == 'Debian'
+
+        - name: "[2/4] Update selected packages (apt, upgrade-only)"
+          ansible.builtin.apt:
+            name: "{{ dep_packages }}"
+            state: latest
+            only_upgrade: true
+          register: dep_p_apt_pkg
+          when: dep_patch_mode == 'update_packages' and ansible_os_family == 'Debian'
+
+        - name: "[2/4] Update selected packages (dnf, upgrade-only)"
+          ansible.builtin.dnf:
+            name: "{{ dep_packages }}"
+            state: latest
+            update_only: true
+          register: dep_p_dnf_pkg
+          when: dep_patch_mode == 'update_packages' and ansible_os_family == 'RedHat' and ansible_pkg_mgr in ['dnf', 'dnf5']
+
+        - name: "[2/4] Update selected packages (yum, upgrade-only)"
+          ansible.builtin.yum:
+            name: "{{ dep_packages }}"
+            state: latest
+            update_only: true
+          register: dep_p_yum_pkg
+          when: dep_patch_mode == 'update_packages' and ansible_os_family == 'RedHat' and ansible_pkg_mgr not in ['dnf', 'dnf5']
+
+        - name: "[2/4] Approved system update (apt, safe upgrade)"
+          ansible.builtin.apt:
+            upgrade: safe
+          register: dep_p_apt_all
+          when: dep_patch_mode == 'update_all' and ansible_os_family == 'Debian'
+
+        - name: "[2/4] Approved system update (dnf)"
+          ansible.builtin.dnf:
+            name: "*"
+            state: latest
+          register: dep_p_dnf_all
+          when: dep_patch_mode == 'update_all' and ansible_os_family == 'RedHat' and ansible_pkg_mgr in ['dnf', 'dnf5']
+
+        - name: "[2/4] Approved system update (yum)"
+          ansible.builtin.yum:
+            name: "*"
+            state: latest
+          register: dep_p_yum_all
+          when: dep_patch_mode == 'update_all' and ansible_os_family == 'RedHat' and ansible_pkg_mgr not in ['dnf', 'dnf5']
+
+        - name: "[3/4] Select the update result that actually ran"
+          ansible.builtin.set_fact:
+            dep_patch: >-
+              {{ [dep_p_apt_pkg | default({}), dep_p_dnf_pkg | default({}), dep_p_yum_pkg | default({}),
+                  dep_p_apt_all | default({}), dep_p_dnf_all | default({}), dep_p_yum_all | default({})]
+                 | rejectattr('skipped', 'defined') | list | first | default({}) }}
+          when: dep_patch_mode != 'package_file'
+
+        - name: "[3/4] Record patch output"
+          ansible.builtin.debug:
+            msg:
+              - "SYNTRIX_EXIT_CODE={{ dep_patch.rc | default(0) }}"
+              - "changed: {{ dep_patch.changed | default(false) }}"
+              - "{{ (dep_patch.stdout_lines | default([])) | join(' | ') }}"
+          when: dep_patch_mode != 'package_file'
+      always:
+        - name: "[4/4] Remove staging directory from target"
+          ansible.builtin.file:
+            path: "{{ dep_remote_dir }}"
+            state: absent
+          when: dep_patch_mode == 'package_file'
+
+    - name: Reboot target (explicitly requested by the administrator)
+      ansible.builtin.reboot:
+        reboot_timeout: 900
+      when: dep_reboot_after | default(false) | bool
