@@ -146,16 +146,15 @@ export default function Sidebar({ profile: authProfile } = {}) {
 
       const { data: profileData } = await supabase
         .from('profiles')
-        .select('full_name, username, email, role')
+        .select('id, email, role, assigned_lab')
         .eq('id', user.id)
         .maybeSingle();
 
+      const resolvedEmail = profileData?.email || user.email || '';
       const name =
-        profileData?.full_name ||
-        profileData?.username ||
         user.user_metadata?.full_name ||
-        user.email?.split('@')[0] ||
-        'User';
+        user.user_metadata?.name ||
+        (resolvedEmail ? resolvedEmail.split('@')[0] : 'User');
 
       const role =
         profileData?.role ||

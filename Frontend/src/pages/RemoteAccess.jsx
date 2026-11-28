@@ -1,5 +1,6 @@
 // src/pages/RemoteAccess.jsx — route: /remote-access
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import PageShell from '../components/layout/PageShell';
 import { Card, Chip, Spinner, TerminalOutput } from '../components/ui';
 import { Modal, Notice } from '../components/deployments/shared';
@@ -40,6 +41,14 @@ export default function RemoteAccess({ profile }) {
     return () => clearInterval(t);
   }, [allowed, load, consoleDevice]);
 
+  // Lock page scroll while the full-screen console is open
+  useEffect(() => {
+    if (!consoleDevice) return undefined;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.body.style.overflow = prev; };
+  }, [consoleDevice]);
+
   const refreshOne = async (d) => {
     try {
       const [fresh] = await listRemoteDevices(d.id);
@@ -79,6 +88,8 @@ export default function RemoteAccess({ profile }) {
   };
 
   const closePrep = () => { stopPolling(); setPrep(null); };
+
+  const closeConsole = () => { setConsoleDevice(null); load(true); };
 
   // ------------------------------------------------------------ render
   return (
@@ -122,7 +133,23 @@ export default function RemoteAccess({ profile }) {
         </Modal>
       )}
 
-      {consoleDevice && <RemoteConsole device={consoleDevice} onClose={() => { setConsoleDevice(null); load(true); }} />}
+      {/* Rendered in a portal on <body> so no parent transform/filter/overflow
+          can shrink it: it always covers the entire browser window. */}
+      {consoleDevice && createPortal(
+        <div
+          style={{
+            position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
+            width: '100vw', height: '100vh',
+            zIndex: 99999, background: '#000',
+            display: 'flex', flexDirection: 'column', overflow: 'hidden',
+          }}
+        >
+          <div style={{ flex: 1, minHeight: 0, width: '100%', height: '100%' }}>
+            <RemoteConsole device={consoleDevice} onClose={closeConsole} />
+          </div>
+        </div>,
+        document.body
+      )}
     </PageShell>
   );
 }

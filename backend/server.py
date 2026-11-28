@@ -567,25 +567,6 @@ async def run_hosts_ini_telemetry_job(job: dict[str, Any]) -> None:
         is_local = is_local_pseudo_host(hostname, ip_address)
 
         async with sem:
-            if is_local:
-                reachable = True
-            else:
-                reachable = await asyncio.to_thread(
-                    ping_host,
-                    ip_address,
-                    dev.get("os_type", "linux"),
-                )
-
-            if not reachable and not is_local:
-                keep_online = bool(prev_online)
-                results_by_host[hostname] = {
-                    "dev": dev,
-                    "reachable": keep_online,
-                    "metrics": None,
-                    "output": f"Host '{hostname}' ({ip_address}) ping check failed; keeping status={'online' if keep_online else 'offline'}.",
-                }
-                return
-
             cli_args = [
                 os.path.join(AUTOMATION_ROOT, "main.py"),
                 "telemetry",
