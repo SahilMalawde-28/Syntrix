@@ -1,0 +1,20 @@
+services:
+  backend:
+    build: .
+    container_name: syntrix-backend
+    restart: unless-stopped
+    env_file: [.env]
+    environment:
+      GUACD_HOST: guacd
+      GUACD_PORT: "4822"
+    ports:
+      - "8080:8080"
+    depends_on: [guacd]
+    volumes:
+      - .:/app
+
+  guacd:
+    image: guacamole/guacd:1.5.5
+    container_name: syntrix-guacd
+    restart: unless-stopped
+    expose: ["4822"]

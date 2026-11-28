@@ -5,59 +5,24 @@ services:
     build: .
     container_name: syntrix-backend
     restart: unless-stopped
-    ports:
-      - "8000:8000"
+    # Host networking so Ansible reaches the college lab subnets directly.
+    # The API listens on the HOST's port 8080 (uvicorn --port 8080 in Dockerfile).
+    network_mode: "host"
     env_file:
       - .env
-    volumes:
-      - .:/app
-    networks:
-      - syntrix-net
-
-  guacd:
-    image: guacamole/guacd:1.5.4
-    container_name: syntrix-guacd
-    restart: always
-    networks:
-      - syntrix-net
-
-  # Dedicated local Postgres database for Guacamole authentication
-  guac-db:
-    image: postgres:15-alpine
-    container_name: syntrix-guac-db
-    restart: always
     environment:
-      POSTGRES_DB: guacamole_db
-      POSTGRES_USER: guacamole_user
-      POSTGRES_PASSWORD: guacamole_password
-    volumes:
-      - guac-db-data:/var/lib/postgresql/data
-    networks:
-      - syntrix-net
-
-  guacamole:
-    image: guacamole/guacamole:1.5.4
-    container_name: syntrix-guacamole
-    restart: always
-    environment:
-      GUACD_HOSTNAME: syntrix-guacd
-      GUACD_PORT: 4822
-      POSTGRESQL_HOSTNAME: syntrix-guac-db
-      POSTGRESQL_PORT: 5432
-      POSTGRESQL_DATABASE: guacamole_db
-      POSTGRESQL_USER: guacamole_user
-      POSTGRESQL_PASSWORD: guacamole_password
-    ports:
-      - "8081:8080"
+      GUACD_HOST: 127.0.0.1
+      GUACD_PORT: "4822"
     depends_on:
       - guacd
-      - guac-db
-    networks:
-      - syntrix-net
+    volumes:
+      - .:/app
 
-volumes:
-  guac-db-data:
-
-networks:
-  syntrix-net:
-    driver: bridge
+  # Apache Guacamole proxy daemon: speaks VNC/RDP to lab PCs and connects to
+  # backend's remote_access WebSocket tunnel on loopback 127.0.0.1:4822.
+  guacd:
+    image: guacamole/guacd:1.5.5
+    container_name: syntrix-guacd
+    restart: unless-stopped
+    network_mode: "host"
+    command: ["/opt/guacamole/sbin/guacd", "-b", "127.0.0.1", "-l", "4822", "-L", "info", "-f"]

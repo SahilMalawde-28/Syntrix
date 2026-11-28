@@ -75,7 +75,7 @@ Fill in `.env` (all the variables are listed below), then:
 ```
 docker compose up -d --build
 docker compose logs -f
-curl http://localhost:8000/health
+curl http://localhost:8080/health
 ```
 
 You should see log lines about polling the jobs table and a `{"status":"ok"}` from the health check. If the container keeps restarting, `docker compose logs --tail=50` will say why.
@@ -198,7 +198,7 @@ Three domains are wired into `main.py`:
 
 **`ansible-playbook` fails with `os.get_blocking` on Windows.** You are running it under Windows Python. Use the container.
 
-**A job finishes but "no hosts matched".** The device has an empty `groups` array, or it is marked offline. Check the row in `devices`, then `curl http://localhost:8000/inventory`.
+**A job finishes but "no hosts matched".** The device has an empty `groups` array, or it is marked offline. Check the row in `devices`, then `curl http://localhost:8080/inventory`.
 
 **The UI shows no data.** Check you are signed in, and that your profile has a role. Row-level security returns empty results, not an error, for a user it does not recognise.
 

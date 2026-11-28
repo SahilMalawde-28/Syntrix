@@ -13,6 +13,9 @@ Syntrix Cloud — Central Backend
   - Keeps `is_online` consistent with live reachability / metrics and drains
     deduplicated `queued_offline` tasks sequentially for hosts that come
     back online.
+
+Run standalone:
+    uvicorn server:app --host 0.0.0.0 --port 8080
 """
 
 import asyncio
@@ -70,6 +73,10 @@ def _noop_rebuild_hosts_ini(*args: Any, **kwargs: Any) -> None:
 deployment_runner.configure(
     supabase, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, ping_host, _noop_rebuild_hosts_ini
 )
+
+from routers import remote_access  # noqa: E402
+
+remote_access.configure(supabase, ping_host, _noop_rebuild_hosts_ini)
 
 _poll_now = asyncio.Event()
 _job_lock = asyncio.Lock()
@@ -887,6 +894,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# ---------------------------------------------------------------------------
+# Remote Desktop Access (REST + WebSocket tunnel to guacd)
+# ---------------------------------------------------------------------------
+
+app.include_router(remote_access.router, prefix="/api/remote-access", tags=["remote-access"])
+
+
+# ---------------------------------------------------------------------------
+# Health
+# ---------------------------------------------------------------------------
 
 @app.get("/health")
 async def health() -> dict[str, str]:
