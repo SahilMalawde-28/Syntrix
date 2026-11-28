@@ -3,7 +3,6 @@ import json
 import re
 import os
 import subprocess
-import socket
 import warnings
 from datetime import datetime, timedelta
 
@@ -12,27 +11,20 @@ from utils.csv_store import (
     read_stored_hosts,
     log_telemetry_event,
     read_recent_telemetry,
-    rebuild_hosts_ini,
     update_host_telemetry,
 )
 
 warnings.filterwarnings("ignore", message=".*urllib3.*match a supported version.*")
 
-def resolve_dynamic_ip(hostname, fallback_ip):
-    """
-    Attempts to resolve current IP via DNS/mDNS if ping to previous IP fails.
-    """
-    try:
-        resolved_ip = socket.gethostbyname(hostname)
-        return resolved_ip
-    except socket.gaierror:
-        return fallback_ip
+
+def _is_local_host(hostname, ip_addr=""):
+    h = str(hostname or "").strip().lower()
+    ip = str(ip_addr or "").strip().lower()
+    return h in {"wsl_local", "win_local"} or ip in {"wsl_local", "win_local", "localhost", "127.0.0.1"}
+
 
 def run_monitoring_primitive(primitive_name, target="all", extra_vars=None):
     target = target if target else "all"
-
-    # Ensure hosts.ini is updated and off devices are excluded before executing playbook
-    rebuild_hosts_ini()
 
     command = [
         "ansible-playbook",
@@ -40,10 +32,10 @@ def run_monitoring_primitive(primitive_name, target="all", extra_vars=None):
         f"primitives/{primitive_name}.yml",
         "--limit", target
     ]
-    
+
     if extra_vars:
         command.extend(["--extra-vars", extra_vars])
-    
+
     try:
         result = subprocess.run(command, capture_output=True, text=True, env=os.environ)
         return {
@@ -54,43 +46,45 @@ def run_monitoring_primitive(primitive_name, target="all", extra_vars=None):
     except Exception as e:
         return {"success": False, "stdout": "", "stderr": str(e)}
 
+
 def parse_and_sync_inventory(raw_output):
     """
     Parse Ansible stdout and sync reachable state and collected metrics into
-    the database-backed device registry.
+    the host registry without modifying hosts.ini or flipping online hosts to
+    offline on empty/partial output.
     """
     nodes = []
+    cleaned_output = raw_output.replace("\r\n", "\n").replace("\r", "\n")
     recap_pattern = re.compile(r'([\w\.\-]+)\s*:\s*ok=(\d+)\s*changed=(\d+)\s*unreachable=(\d+)\s*failed=(\d+)')
-    
     stored_hosts = {h["hostname"]: h for h in read_stored_hosts()}
 
-    for line in raw_output.splitlines():
+    for line in cleaned_output.splitlines():
         match = recap_pattern.search(line)
         if match:
             host, ok, changed, unreachable, failed = match.groups()
-            is_off = int(unreachable) > 0
+            is_unreachable = int(unreachable) > 0
             is_failed = int(failed) > 0
+            has_ok = int(ok) > 0 or int(changed) > 0
 
             cached_host = stored_hosts.get(host, {})
             last_known_ip = cached_host.get("ip", host)
             mac_addr = cached_host.get("mac_address", "UNKNOWN")
             group_name = cached_host.get("group", "linux_hosts")
+            prev_status = cached_host.get("status", "off")
 
-            current_ip = last_known_ip
-            if is_off:
-                resolved = resolve_dynamic_ip(host, last_known_ip)
-                if resolved != last_known_ip:
-                    current_ip = resolved
-                    status = "online"
-                else:
-                    status = "off"
-            else:
+            if _is_local_host(host, last_known_ip):
+                status = "online"
+            elif has_ok:
                 status = "warn" if is_failed else "online"
+            elif is_unreachable:
+                status = "off"
+            else:
+                status = prev_status if prev_status == "online" else "off"
 
             upsert_host(
                 hostname=host,
                 mac_address=mac_addr,
-                current_ip=current_ip,
+                current_ip=last_known_ip,
                 status=status,
                 os_name=cached_host.get("os", "Linux"),
                 group=group_name
@@ -98,7 +92,7 @@ def parse_and_sync_inventory(raw_output):
 
             nodes.append({
                 "name": host,
-                "ip": current_ip,
+                "ip": last_known_ip,
                 "os": cached_host.get("os", "Linux"),
                 "status": status,
                 "cpu": None,
@@ -113,7 +107,7 @@ def parse_and_sync_inventory(raw_output):
         r"disk=(?P<disk>\d+(?:[\.,]\d+)?)\s+"
         r"uptime=(?P<uptime>\d+)"
     )
-    for match in telemetry_pattern.finditer(raw_output):
+    for match in telemetry_pattern.finditer(cleaned_output):
         metrics = match.groupdict()
         hostname = metrics["host"]
         cpu = float(metrics["cpu"].replace(",", "."))
@@ -124,30 +118,29 @@ def parse_and_sync_inventory(raw_output):
 
         node = next((item for item in nodes if item["name"] == hostname), None)
         if node:
-            node.update({"cpu": cpu, "memory": ram, "disk": disk})
+            node.update({"cpu": cpu, "memory": ram, "disk": disk, "status": "online"})
 
-    # Include offline/unseen nodes in returned dashboard JSON state without executing against them
     for hostname, host_data in stored_hosts.items():
         if not any(n["name"] == hostname for n in nodes):
+            ip_val = host_data.get("ip", "0.0.0.0")
+            status_val = "online" if _is_local_host(hostname, ip_val) else host_data.get("status", "off")
             nodes.append({
                 "name": hostname,
-                "ip": host_data.get("ip", "0.0.0.0"),
+                "ip": ip_val,
                 "os": host_data.get("os", "Linux"),
-                "status": host_data.get("status", "off"),
+                "status": status_val,
                 "cpu": None,
                 "memory": None,
                 "disk": None,
             })
 
-    # Sync hosts.ini structure with current active nodes
-    rebuild_hosts_ini()
-
     return nodes
 
+
 def get_real_chart_data():
-    days_map = { (datetime.now() - timedelta(days=i)).strftime("%a"): {"success": 0, "failed": 0} for i in range(6, -1, -1) }
+    days_map = {(datetime.now() - timedelta(days=i)).strftime("%a"): {"success": 0, "failed": 0} for i in range(6, -1, -1)}
     records = read_recent_telemetry(limit=200)
-    
+
     for r in records:
         try:
             dt = datetime.strptime(r["timestamp"], "%Y-%m-%d %H:%M:%S")
@@ -161,6 +154,7 @@ def get_real_chart_data():
             continue
 
     return [{"day": day, "success": data["success"], "failed": data["failed"]} for day, data in days_map.items()]
+
 
 def run_telemetry_cli(args):
     action = args.action
@@ -177,7 +171,7 @@ def run_telemetry_cli(args):
                     "name": h["hostname"],
                     "ip": h["ip"],
                     "os": h.get("os", "Linux"),
-                    "status": h["status"],
+                    "status": "online" if _is_local_host(h["hostname"], h.get("ip", "")) else h["status"],
                     "cpu": None, "memory": None, "disk": None,
                 } for h in stored
             ]
@@ -204,11 +198,12 @@ def run_telemetry_cli(args):
         print(json.dumps(payload))
         sys.exit(0)
 
+
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Telemetry Controller")
     parser.add_argument("action", choices=["get-stats"])
     parser.add_argument("--target", default="all")
-    
+
     args = parser.parse_args()
     run_telemetry_cli(args)

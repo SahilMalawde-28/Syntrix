@@ -28,7 +28,12 @@ import {
   SettingsPage,
 } from './pages/DomainPages';
 
+
 import { supabase, getProfile, supabaseConfigured } from './lib/supabase';
+
+import RemoteDesktopPage from './pages/RemoteDesktopPage';
+
+
 
 import './index.css';
 
@@ -233,6 +238,7 @@ export default function App() {
                 path="/"
                 element={<Dashboard profile={profile} />}
               />
+              <Route path="/remote/:hostname" element={<RemoteDesktopPage />} />
 
               {/* Inventory */}
               <Route

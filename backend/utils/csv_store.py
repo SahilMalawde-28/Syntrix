@@ -1,31 +1,10 @@
-"""
-utils/csv_store.py — DEVICE REGISTRY, now backed by Supabase.
-
-Despite the filename (kept so controllers/*.py need ZERO changes — every
-function signature and return shape below is identical to the old
-CSV-backed version), this module no longer reads or writes
-hosts_inventory.csv. The `devices` table in Supabase is the single source
-of truth. This is what makes that actually true, instead of just true in
-the web UI while main.py quietly used the CSV underneath.
-
-Telemetry event logging (log_telemetry_event / read_recent_telemetry) is
-UNCHANGED and still uses telemetry_log.csv — that's a simple activity
-history for the dashboard chart, not part of "the inventory", and moving
-it wasn't asked for. Only the host-registry functions below were rewired.
-
-Requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in the environment.
-When main.py runs as a subprocess of backend/server.py, it inherits these
-automatically (server.py loads them via python-dotenv into its own
-process env, and subprocess.run() without an explicit `env=` argument
-inherits the full parent environment).
-"""
-
 import csv
 import os
 import re
 import socket
 import subprocess
 import platform
+import tempfile
 from collections import defaultdict
 from datetime import datetime
 from functools import lru_cache
@@ -33,19 +12,6 @@ from functools import lru_cache
 CSV_TELEMETRY_PATH = "telemetry_log.csv"
 INI_HOSTS_PATH = "inventory/hosts.ini"
 
-# Credentials come from the environment (backend/.env — never committed to
-# git), not from literals in this source file. A hardcoded password string
-# in a .py file is worse than one in a gitignored .env: source code is the
-# thing you're most likely to accidentally commit/share/paste somewhere.
-#
-# SSH to Linux hosts is now KEY-based (passwordless) — see
-# SSH_PRIVATE_KEY_PATH. There is no SSH password to store at all for Linux.
-#
-# `become` (sudo) still needs a password — sudo has no passwordless mode
-# here by design (NOPASSWD sudoers rules are themselves a bigger security
-# trade-off many admins avoid) — so ANSIBLE_BECOME_PASSWORD is the one
-# secret Linux still needs. Windows still authenticates with a real
-# password over WinRM (no passwordless-WinRM equivalent set up here).
 SSH_PRIVATE_KEY_PATH = os.environ.get(
     "ANSIBLE_SSH_PRIVATE_KEY_PATH", "/app/inventory/keys/id_ed25519_lab"
 )
@@ -102,7 +68,6 @@ def read_recent_telemetry(limit=15):
 # ── 2. Hosts Inventory Handler — NOW SUPABASE-BACKED ───────────────────────
 
 def _row_to_host_dict(row: dict) -> dict:
-    """Supabase `devices` row -> the exact dict shape callers already expect."""
     groups = row.get("groups") or []
     group_str = ";".join(groups) if groups else ""
     return {
@@ -127,7 +92,7 @@ def upsert_host(hostname, mac_address, current_ip, status, os_name="Linux", grou
     elif isinstance(group, str) and group:
         groups = [g.strip() for g in re.split(r"[;,]", group) if g.strip()]
     else:
-        groups = None  # None -> don't touch existing groups on update
+        groups = None
 
     row = {
         "hostname": hostname,
@@ -139,8 +104,7 @@ def upsert_host(hostname, mac_address, current_ip, status, os_name="Linux", grou
         row["mac_address"] = mac_address
     if groups is not None:
         row["groups"] = groups
-    elif groups is None:
-        # New host, no group given -> same default the old CSV version used.
+    else:
         existing = _client().table("devices").select("hostname").eq("hostname", hostname).execute()
         if not existing.data:
             row["groups"] = ["windows_hosts" if row["os_type"] == "windows" else "linux_hosts"]
@@ -150,7 +114,6 @@ def upsert_host(hostname, mac_address, current_ip, status, os_name="Linux", grou
 
 
 def update_host_telemetry(hostname, cpu_percent, ram_percent, disk_percent, uptime_sec):
-    """Persist metrics collected by the telemetry playbook for one device."""
     _client().table("devices").update(
         {
             "cpu_percent": cpu_percent,
@@ -162,40 +125,45 @@ def update_host_telemetry(hostname, cpu_percent, ram_percent, disk_percent, upti
     ).eq("hostname", hostname).execute()
 
 
-# ── 3. Dynamic INI Rebuilder — reads Supabase instead of the CSV ──────────
+# ── 3. INI Builder + Pre-Flight Ansible Ping Check ────────────────────────
 
-def rebuild_hosts_ini():
-    hosts = read_stored_hosts()
-    if not hosts:
-        return
-
+def _render_ini_from_hosts(hosts: list[dict], include_local_py: bool = True) -> str:
     groups = defaultdict(list)
     for h in hosts:
-        if h["status"].lower() == "off":
-            continue
-        for g in h["groups"]:
+        host_groups = h.get("groups") or [
+            "windows_hosts" if str(h.get("os", "")).lower() == "windows" else "linux_hosts"
+        ]
+        for g in host_groups:
             groups[g].append(h)
 
     ini_lines = []
+    seen_groups = []
     for group_name, group_hosts in groups.items():
+        if group_name not in seen_groups:
+            seen_groups.append(group_name)
         ini_lines.append(f"[{group_name}]")
-        seen = set()
+        seen_hosts = set()
         for h in group_hosts:
-            hostname = h["hostname"]
-            if hostname in seen:
+            hostname = str(h["hostname"]).strip()
+            if not hostname or hostname in seen_hosts:
                 continue
-            seen.add(hostname)
-            ip = h["ip"]
-            if hostname == "wsl_local" or ip in ("127.0.0.1", "localhost", "wsl_local"):
-                ini_lines.append(f"{hostname} ansible_host=localhost ansible_connection=local")
+            seen_hosts.add(hostname)
+            ip = str(h["ip"]).strip()
+            if hostname in ("wsl_local", "win_local") or ip in ("127.0.0.1", "localhost", "wsl_local", "win_local"):
+                py_interp = "/usr/local/bin/python3" if include_local_py else "/usr/bin/python3"
+                ini_lines.append(
+                    f"{hostname:<9} ansible_host=localhost ansible_connection=local "
+                    f"ansible_python_interpreter={py_interp}"
+                )
             else:
-                ini_lines.append(f"{hostname} ansible_host={ip}")
+                ini_lines.append(f"{hostname:<9} ansible_host={ip}")
         ini_lines.append("")
 
-    if any("linux" in g.lower() for g in groups):
+    if any("linux" in g.lower() for g in seen_groups):
         ini_lines.append(
             "[linux_hosts:vars]\n"
             "ansible_user=ansible_user\n"
+            "ansible_ssh_common_args='-o StrictHostKeyChecking=no'\n"
             f"ansible_ssh_private_key_file={SSH_PRIVATE_KEY_PATH}\n"
             "ansible_become=true\n"
             "ansible_become_method=sudo\n"
@@ -210,7 +178,7 @@ def rebuild_hosts_ini():
                 file=sys.stderr,
             )
 
-    if any("win" in g.lower() for g in groups):
+    if any("win" in g.lower() for g in seen_groups):
         ini_lines.append(
             "[windows_hosts:vars]\n"
             "ansible_user=ansible_user\n"
@@ -220,15 +188,63 @@ def rebuild_hosts_ini():
             "ansible_winrm_scheme=http\n"
             "ansible_winrm_server_cert_validation=ignore\n"
             "ansible_winrm_transport=ntlm\n"
+            "# DISABLE Linux sudo for Windows targets\n"
+            "ansible_become=false\n"
         )
 
+    if seen_groups:
+        ini_lines.append("[all:children]\n" + "\n".join(seen_groups) + "\n")
+
+    return "\n".join(ini_lines).strip() + ("\n" if ini_lines else "")
+
+
+def _ansible_ping_check(ini_path: str, hostname: str, os_name: str, timeout: int = 12) -> bool:
+    module_name = "win_ping" if str(os_name).strip().lower() == "windows" else "ping"
+    cmd = ["ansible", hostname, "-i", ini_path, "-m", module_name, "-T", str(timeout)]
+    env = dict(os.environ, ANSIBLE_NOCOLOR="1", ANSIBLE_HOST_KEY_CHECKING="False")
+    try:
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout + 5)
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def rebuild_hosts_ini():
+    hosts = read_stored_hosts()
+    if not hosts:
+        return
+
+    candidate_ini = _render_ini_from_hosts(hosts, include_local_py=True)
+    with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8", suffix=".ini") as tf:
+        tf.write(candidate_ini)
+        temp_ini = tf.name
+
+    reachable_hosts = []
+    now_iso = datetime.now().astimezone().isoformat()
+
+    try:
+        for h in hosts:
+            hostname = str(h["hostname"]).strip()
+            if not hostname:
+                continue
+            ok = _ansible_ping_check(temp_ini, hostname, h.get("os", "Linux"))
+            _client().table("devices").update(
+                {"is_online": ok, "last_seen": now_iso}
+            ).eq("hostname", hostname).execute()
+            h["status"] = "online" if ok else "off"
+            if ok:
+                reachable_hosts.append(h)
+    finally:
+        if os.path.exists(temp_ini):
+            os.remove(temp_ini)
+
+    final_ini = _render_ini_from_hosts(reachable_hosts, include_local_py=True)
     os.makedirs(os.path.dirname(INI_HOSTS_PATH), exist_ok=True)
     with open(INI_HOSTS_PATH, mode="w", encoding="utf-8") as f:
-        f.write("\n".join(ini_lines).strip() + "\n")
+        f.write(final_ini)
 
 
-# ── 4. Network Discovery & Reachability Engine — UNCHANGED logic, ─────────
-#      writes results to Supabase instead of the CSV.
+# ── 4. Network Discovery & Reachability Engine ─────────────────────────────
 
 def check_tcp_port(ip, port, timeout=1):
     try:
@@ -267,26 +283,8 @@ def sync_network_hosts():
     hosts = read_stored_hosts()
     if not hosts:
         return hosts
-
-    for h in hosts:
-        clean_ip = str(h["ip"]).strip()
-        clean_hostname = str(h["hostname"]).strip()
-
-        if clean_hostname in ("wsl_local", "win_local") or clean_ip in (
-            "127.0.0.1", "localhost", "wsl_local", "win_local",
-        ):
-            new_status = "online"
-        else:
-            new_status = "online" if ping_host(clean_ip, os_type=h.get("os", "Linux")) else "off"
-
-        if h["status"] != new_status:
-            _client().table("devices").update(
-                {"is_online": new_status == "online"}
-            ).eq("hostname", clean_hostname).execute()
-            h["status"] = new_status
-
     rebuild_hosts_ini()
-    return hosts
+    return read_stored_hosts()
 
 
 if __name__ == "__main__":

@@ -1,16 +1,63 @@
-# Now lives at backend/docker-compose.yml, and backend/ contains
-# EVERYTHING: server.py, main.py, controllers/, primitives/, utils/,
-# playbooks/, inventory/. One bind mount covers all of it.
+version: '3.8'
+
 services:
   backend:
     build: .
     container_name: syntrix-backend
     restart: unless-stopped
-    # Host networking so Ansible reaches the college lab subnets directly.
-    network_mode: "host"
+    ports:
+      - "8000:8000"
     env_file:
       - .env
     volumes:
-      # Bind-mount this whole folder so edits to main.py/controllers/
-      # playbooks/credentials take effect without a rebuild.
       - .:/app
+    networks:
+      - syntrix-net
+
+  guacd:
+    image: guacamole/guacd:1.5.4
+    container_name: syntrix-guacd
+    restart: always
+    networks:
+      - syntrix-net
+
+  # Dedicated local Postgres database for Guacamole authentication
+  guac-db:
+    image: postgres:15-alpine
+    container_name: syntrix-guac-db
+    restart: always
+    environment:
+      POSTGRES_DB: guacamole_db
+      POSTGRES_USER: guacamole_user
+      POSTGRES_PASSWORD: guacamole_password
+    volumes:
+      - guac-db-data:/var/lib/postgresql/data
+    networks:
+      - syntrix-net
+
+  guacamole:
+    image: guacamole/guacamole:1.5.4
+    container_name: syntrix-guacamole
+    restart: always
+    environment:
+      GUACD_HOSTNAME: syntrix-guacd
+      GUACD_PORT: 4822
+      POSTGRESQL_HOSTNAME: syntrix-guac-db
+      POSTGRESQL_PORT: 5432
+      POSTGRESQL_DATABASE: guacamole_db
+      POSTGRESQL_USER: guacamole_user
+      POSTGRESQL_PASSWORD: guacamole_password
+    ports:
+      - "8081:8080"
+    depends_on:
+      - guacd
+      - guac-db
+    networks:
+      - syntrix-net
+
+volumes:
+  guac-db-data:
+
+networks:
+  syntrix-net:
+    driver: bridge
