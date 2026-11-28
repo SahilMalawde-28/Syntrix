@@ -60,6 +60,7 @@ export default function RemoteConsole({ device, onClose }) {
     let keyboard = null;
     let resizeObs = null;
     let resizeTimer = null;
+    let isUp = false;
     const viewport = viewportRef.current;
 
     (async () => {
@@ -79,7 +80,7 @@ export default function RemoteConsole({ device, onClose }) {
       el.style.cursor = 'none';             // the remote cursor is drawn in the canvas
       viewport.appendChild(el);
 
-      client.onstatechange = (s) => !disposed && setState(s);
+      client.onstatechange = (s) => { isUp = s === State.CONNECTED; if (!disposed) setState(s); };
       const fail = (status) => { if (!disposed) setError(describeError(status)); };
       client.onerror = fail;
       tunnel.onerror = fail;
@@ -109,7 +110,7 @@ export default function RemoteConsole({ device, onClose }) {
         clearTimeout(resizeTimer);
         resizeTimer = setTimeout(() => {
           const r = viewport.getBoundingClientRect();
-          if (client.isConnected?.() && r.width > 200 && r.height > 200) {
+          if (isUp && r.width > 200 && r.height > 200) {
             client.sendSize(Math.floor(r.width), Math.floor(r.height));   // best effort: only some VNC servers (TigerVNC) can resize
           }
         }, 500);

@@ -267,6 +267,7 @@ def prep(monkeypatch):
     monkeypatch.setattr(ra, "_sb", sb)
     monkeypatch.setattr(ra, "_ping", lambda ip, os_type="linux": True)
     monkeypatch.setattr(ra, "_rebuild", lambda: None)
+    monkeypatch.setattr(ra, "_host_in_inventory", lambda hostname: True)
     calls = []
 
     def fake_run(playbook, variables, hostname, span, on_progress, timeout, on_line=None):
@@ -333,3 +334,33 @@ def test_linux_gets_fallback_user_and_unreachable_host_is_refused(prep, monkeypa
     monkeypatch.setattr(ra, "_ping", lambda ip, os_type="linux": False)
     run = _run(sb.tables["devices"][0])
     assert run["status"] == "failed" and len(calls) == 1         # playbook not started
+
+
+def test_device_missing_from_inventory_fails_with_actionable_message(prep, monkeypatch):
+    sb, calls, rc = prep
+    monkeypatch.setattr(ra, "_host_in_inventory", lambda hostname: False)
+    run = _run(sb.tables["devices"][0])
+    assert run["status"] == "failed" and run["rc"] == -1
+    text = "\n".join(run["lines"])
+    assert "hosts.ini" in text and "lab-pc-1" in text and "192.168.56.101" in text and "Telemetry" in text
+    assert calls == []                                            # ansible never started
+    assert sb.tables["device_remote_credentials"][0]["vnc_password"] == "Ab3dEf9h"
+
+
+def test_inventory_check_that_cannot_run_never_blocks_prepare(prep, monkeypatch):
+    sb, calls, rc = prep
+    monkeypatch.setattr(ra, "_host_in_inventory", lambda hostname: None)
+    assert _run(sb.tables["devices"][0])["status"] == "success"
+
+
+def test_host_in_inventory_uses_real_ansible_inventory(tmp_path, monkeypatch):
+    import shutil
+    if not shutil.which("ansible-inventory"):
+        pytest.skip("ansible-inventory not installed")
+    ini = tmp_path / "hosts.ini"
+    ini.write_text("[linux_hosts]\nlab-pc-1 ansible_host=10.0.0.5\n")
+    monkeypatch.setenv("SYNTRIX_INVENTORY", str(ini))
+    assert ra._host_in_inventory("lab-pc-1") is True
+    assert ra._host_in_inventory("ghost-pc") is False
+    monkeypatch.setenv("SYNTRIX_INVENTORY", str(tmp_path / "missing.ini"))
+    assert ra._host_in_inventory("lab-pc-1") in (False, None)   # unreadable inventory must not raise

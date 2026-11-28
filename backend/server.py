@@ -31,11 +31,9 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
-from cryptography.fernet import Fernet
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 from supabase import Client, create_client
 
 load_dotenv()
@@ -941,41 +939,3 @@ async def run_now(job_id: str) -> dict[str, str]:
 
     asyncio.create_task(run_job(job))
     return {"status": "triggered"}
-
-
-SECRET_KEY = os.getenv("GUAC_ENCRYPTION_KEY", Fernet.generate_key())
-cipher = Fernet(SECRET_KEY)
-
-
-class RemoteConnectionRequest(BaseModel):
-    hostname: str
-    protocol: str
-    port: int = 3389
-    username: str
-    password: str
-
-
-@app.post("/api/remote/token")
-async def generate_remote_session_token(req: RemoteConnectionRequest):
-    try:
-        connection_params = {
-            "connection": {
-                "type": req.protocol,
-                "settings": {
-                    "hostname": req.hostname,
-                    "port": str(req.port),
-                    "username": req.username,
-                    "password": req.password,
-                    "ignore-cert": "true",
-                    "security": "any",
-                    "enable-wallpaper": "false",
-                    "enable-theming": "true",
-                },
-            }
-        }
-        raw_json = json.dumps(connection_params)
-        encrypted_token = cipher.encrypt(raw_json.encode()).decode()
-        guac_url = f"http://localhost:8080/guacamole/#/client/{encrypted_token}"
-        return {"status": "success", "session_url": guac_url, "hostname": req.hostname}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to create session: {str(e)}")

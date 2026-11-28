@@ -1,6 +1,6 @@
 // src/App.jsx
 import React, { useEffect, useState } from 'react';
-import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 
 import Sidebar from './components/layout/Sidebar';
 import Topbar from './components/layout/Topbar';
@@ -32,7 +32,6 @@ import {
 
 import { supabase, getProfile, supabaseConfigured } from './lib/supabase';
 
-import RemoteDesktopPage from './pages/RemoteDesktopPage';
 
 
 
@@ -239,7 +238,7 @@ export default function App() {
                 path="/"
                 element={<Dashboard profile={profile} />}
               />
-              <Route path="/remote/:hostname" element={<RemoteDesktopPage />} />
+              <Route path="/remote/:hostname" element={<Navigate to="/remote-access" replace />} />
 
               {/* Inventory */}
               <Route

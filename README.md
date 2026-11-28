@@ -25,14 +25,14 @@ Syntrix/
 │   ├── primitives/    small single-purpose playbooks
 │   ├── playbooks/     larger playbooks built from the primitives
 │   ├── utils/         csv_store.py (device registry, see notes) and helpers
-│   ├── inventory/     hosts.ini lives here, generated, do not edit
+│   ├── inventory/     hosts.ini (git-ignored; rebuilt by Telemetry jobs, see hosts.ini.example)
 │   ├── ansible.cfg
 │   ├── Dockerfile
 │   ├── docker-compose.yml
 │   └── .env           your secrets, not committed
 ├── database/
 │   ├── schema.sql
-│   └── migrations/    002, 003, 004, run in order after schema.sql
+│   └── migrations/    002, 003, 004, 007, run in order after schema.sql
 └── scripts/
     └── import_csv_to_supabase.py    one-off, for moving an old hosts_inventory.csv
 ```
@@ -57,7 +57,10 @@ database/schema.sql
 database/migrations/002_inventory_columns.sql
 database/migrations/003_inventory_registry_columns.sql
 database/migrations/004_job_host_status.sql
+database/migrations/007_remote_access.sql
 ```
+
+`007` is required by the Remote Access page: without it `GET /api/remote-access/devices` fails because the `remote_*` columns on `devices` do not exist.
 
 Then, under Authentication, create your first user. A profile row is created for them automatically with the role `lab_incharge`. Open the `profiles` table and change your own role to `hod`. For a lab in-charge, set `assigned_lab` to something like `lab_1`.
 
@@ -135,6 +138,35 @@ VITE_SUPABASE_ANON_KEY=your-anon-key
 
 Use the anon key here and never the service role key, since everything in the frontend ends up in the browser. Then `npm run dev` and open http://localhost:3000. You need to sign in, because with no session the row-level security policies return nothing at all.
 
+## Remote Desktop Access
+
+The **Remote Access** page (HOD and Lab In-Charge only) shows a PC's desktop in the browser. The browser talks to the FastAPI backend over a WebSocket, the backend talks to **guacd** (Apache Guacamole's proxy daemon), and guacd speaks VNC to the PC on TCP 5900.
+
+```
+Browser (guacamole-common-js) --ws--> backend /api/remote-access/ws/{id} --> guacd :4822 --VNC--> PC :5900
+```
+
+**Set up once**
+
+1. Run `database/migrations/007_remote_access.sql` in the Supabase SQL editor.
+2. Start the backend *and* guacd together: `docker compose up -d --build` (Linux server, host networking) or `docker compose -f docker-compose.windows.yml up -d --build` (Docker Desktop). Both files start a `guacd` container; guacd has no authentication, so it must stay reachable only from the backend.
+3. Make sure the PC is in `backend/inventory/hosts.ini` (copy `hosts.ini.example`; see the note in it about Telemetry jobs rebuilding the file).
+4. In `Frontend/.env`, set `VITE_BACKEND_URL` if the backend is not on the same host as the UI on port 8080. Behind HTTPS use `https://` (the page then uses `wss://` automatically).
+
+**Using it.** On the Remote Access page click **Prepare Host (Install VNC)** once per PC. This runs `ansible/remote_access/setup_remote_access.yml`: TightVNC on Windows (WinRM), x11vnc on Linux (SSH; TigerVNC if the PC has no desktop session). A random 8-character VNC password is generated and stored in `device_remote_credentials`, which the browser can never read. When the card shows *Port 5900 Open*, click **Connect Desktop**.
+
+**If it does not work**
+
+| Symptom | Cause |
+| --- | --- |
+| Page says it cannot reach the backend | Wrong `VITE_BACKEND_URL`, backend not running, or `curl http://<server>:8080/health` fails |
+| "Remote access is limited to HOD and Lab In-Charge" | Your `profiles.role` is not `hod` or `lab_incharge` |
+| Prepare Host: "not in the Ansible inventory" | The PC is missing from `hosts.ini` (see step 3) |
+| Prepare Host: "unreachable" | PC is off, or SSH (22) / WinRM (5985) is blocked |
+| Connect: "guacd is not reachable" (status 520) | The `guacd` container is not running. Check `docker compose ps` |
+| Connect: status 519 | VNC server refused or is down. Run Prepare Host again |
+| Black screen on Linux | Wayland is active. The playbook disables it in GDM, which needs a reboot of that PC |
+
 ## How a job runs
 
 1. The UI inserts a row into `jobs` with a domain, an action, a target and any extra parameters, and the row starts as `pending`.
@@ -184,7 +216,7 @@ Three domains are wired into `main.py`:
 
 - Only the container itself has been tested as a target (a device named `wsl_local`, connected with Ansible's local connection). SSH and WinRM to separate machines are set up as described above but have not been run end to end yet.
 - Most of the pages in `DomainPages.jsx` (software, config, patches, services, network, logs, provision, compliance, diagnostics, alerts, reports) call domains that do not exist in `main.py`. They queue a job that fails with an argument error until a controller is written for them.
-- `BackupPage.jsx` expects streaming endpoints that the backend does not have, and `InventoryPage.jsx` calls an `inventory gather_facts` action that does not exist. The backup playbooks and primitives are in the repo but `main.py` does not route to them.
+- `BackupPage.jsx` expects streaming endpoints that the backend does not have (its buttons now say so instead of crashing), and `InventoryPage.jsx` calls an `inventory gather_facts` action that does not exist. The backup playbooks and primitives are in the repo but `main.py` does not route to them.
 - The "Cloud" indicator in the top bar is a static dot. It is not tied to a real connection check.
 - `WinRM` is plain HTTP with basic auth, and the sudo and Windows passwords sit in `.env` in plain text. That is acceptable for a closed lab network. Ansible Vault or a secrets manager would be the next step up.
 

@@ -14,6 +14,11 @@ const TASKS = [
   { id:'cleanup',       title:'Cleanup Storage',        sub:'Keep N most recent, delete older archives + metadata',   color:'#e05555', delay:300, needsKeep:true },
 ];
 
+const BACKEND_CALLS = {
+  backup_config: 'streamBackup', verify: 'streamVerify', restore: 'streamRestore',
+  backup_user: 'backupUser', schedule: 'scheduleBackup', cleanup: 'cleanupBackups',
+};
+
 const STATS = [
   { label:'Last Backup',  value:'2h ago', numeric:false, sub:'hosts_backup_2026-04-11.zip', color:'#17c97c', gauge:92  },
   { label:'Files Stored', value:14,       numeric:true,  sub:'C:\\BackupStorage',           color:'#efefed', gauge:58  },
@@ -68,6 +73,17 @@ export default function BackupPage() {
 
   function handleRun(task) {
     setActiveTask(task.id);
+    // These helpers belonged to the old Flask/SSE backend and are not in api/client.js yet.
+    // Say so instead of crashing with "api.xyz is not a function".
+    const needed = BACKEND_CALLS[task.id];
+    if (needed && typeof api[needed] !== 'function') {
+      setResult({ success: false });
+      setLines([
+        `"${task.title}" is not available yet: the Syntrix backend has no backup domain.`,
+        'The playbooks exist in backend/playbooks/ but main.py does not route to them, so nothing was run.',
+      ]);
+      return;
+    }
     if      (task.id === 'backup_config') runStream(() => api.streamBackup(hosts));
     else if (task.id === 'verify')        runStream(() => api.streamVerify(hosts));
     else if (task.id === 'restore')       { if (!backupId) { alert('Enter a backup_id first'); return; } runStream(() => api.streamRestore(backupId, hosts)); }

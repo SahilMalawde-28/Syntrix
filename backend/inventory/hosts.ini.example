@@ -1,0 +1,39 @@
+# Copy to hosts.ini and fill in:   cp inventory/hosts.ini.example inventory/hosts.ini
+# hosts.ini is git-ignored because it holds passwords.
+#
+# Every PC you want Ansible to reach - including Remote Access > "Prepare Host" -
+# must be listed here, under the group matching its OS. The name on the left must
+# match the `hostname` column of the Supabase `devices` table.
+# NOTE: a Telemetry job (Dashboard refresh) REBUILDS this file from the devices table,
+# keeping only PCs that answer Ansible, using the passwords from backend/.env.
+
+[linux_hosts]
+wsl_local ansible_host=localhost ansible_connection=local
+lab1-pc01 ansible_host=192.0.2.10
+
+[linux_hosts:vars]
+ansible_user=ansible_user
+ansible_ssh_common_args='-o StrictHostKeyChecking=no'
+ansible_ssh_private_key_file=/app/inventory/keys/id_ed25519_lab
+ansible_become=true
+ansible_become_method=sudo
+ansible_become_pass=CHANGE_ME
+
+
+[windows_hosts]
+lab1-pc02 ansible_host=192.0.2.20
+
+[windows_hosts:vars]
+ansible_user=ansible_user
+ansible_password=CHANGE_ME
+ansible_connection=winrm
+ansible_winrm_transport=basic
+ansible_winrm_server_cert_validation=ignore
+ansible_port=5985
+# Never use sudo-style escalation over WinRM
+ansible_become=false
+
+
+[all:children]
+linux_hosts
+windows_hosts

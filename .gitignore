@@ -54,8 +54,15 @@ telemetry_log.csv
 # Uncomment below if you want hosts_inventory.csv to be local-only:
 # hosts_inventory.csv
 
-# Ansible runtime files
-inventory/hosts.ini
+# Ansible runtime files.
+# NOTE: a pattern containing a slash is anchored to the repo root, so the old
+# "inventory/hosts.ini" never matched backend/inventory/hosts.ini - which is how
+# the inventory (with passwords) and the SSH key got committed.
+**/inventory/hosts.ini
+**/inventory/keys/id_*
+!**/inventory/keys/*.pub
+**/inventory/group_vars/*.yml
+!**/inventory/group_vars/*.yml.example
 *.retry
 
 # ==========================================

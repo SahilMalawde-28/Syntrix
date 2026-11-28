@@ -21,13 +21,14 @@ Security model
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
 import secrets
 import string
+import subprocess
 import threading
-import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,6 +55,8 @@ HANDSHAKE_TIMEOUT = 15.0
 ALLOWED_ROLES = ("hod", "lab_incharge")
 VNC_PORT = 5900
 VNC_PASSWORD_LEN = 8          # VNC authentication only uses the first 8 characters
+
+_bg_tasks: set = set()   # strong refs so fire-and-forget tasks are not garbage-collected mid-run
 
 _sb = None
 _ping: Optional[Callable[..., bool]] = None
@@ -207,7 +210,9 @@ async def list_devices(
             except Exception:
                 log.exception("could not update remote_last_checked for %s", d.get("hostname"))
 
-    asyncio.create_task(asyncio.to_thread(touch))
+    task = asyncio.create_task(asyncio.to_thread(touch))
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
     return [_public(d, ok) for d, ok in zip(devices, results)]
 
 
@@ -219,12 +224,47 @@ _runs: dict[str, dict[str, Any]] = {}
 _runs_lock = threading.Lock()
 
 
+def _host_in_inventory(hostname: str) -> Optional[bool]:
+    """
+    Is `hostname` known to the Ansible inventory the playbook will use?
+
+    The inventory (backend/inventory/hosts.ini) is NOT regenerated from the
+    `devices` table any more, so a PC added on the Inventory page but missing
+    from hosts.ini would make ansible-playbook die with the unhelpful
+    "Specified inventory, host pattern and/or --limit leaves us without hosts".
+    Returns None when ansible-inventory itself cannot answer - never block on that.
+    """
+    try:
+        proc = subprocess.run(
+            ["ansible-inventory", "-i", dc._inventory(), "--list"],
+            cwd=BACKEND_DIR, capture_output=True, text=True, timeout=30,
+            env=dict(os.environ, ANSIBLE_NOCOLOR="1"),
+        )
+        if proc.returncode != 0:
+            return None
+        return hostname in (json.loads(proc.stdout).get("_meta", {}).get("hostvars") or {})
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
 def _run_prepare(device: dict[str, Any], run: dict[str, Any]) -> None:
     """Runs in a worker thread (blocking subprocess), like the deployments module."""
     hostname = device["hostname"]
     secrets_to_mask: list[str] = []
     try:
-        # inventory only lists hosts marked online (see utils.csv_store)
+        if _host_in_inventory(hostname) is False:
+            run["lines"].append(
+                f"'{hostname}' is registered in Syntrix but is not in the Ansible inventory ({dc._inventory()})."
+            )
+            run["lines"].append(
+                "Syntrix rebuilds the inventory from the devices table whenever a Telemetry job runs "
+                "(Dashboard refresh), but only includes PCs that answer Ansible (SSH for Linux, WinRM for Windows). "
+                "Check the PC is on and reachable, run a Telemetry refresh, then run Prepare Host again. "
+                f"Or add it manually: '{hostname} ansible_host={device.get('ip_address')}' under "
+                "[linux_hosts] / [windows_hosts] in backend/inventory/hosts.ini."
+            )
+            run.update(status="failed", rc=-1)
+            return
         reachable = _ping(device["ip_address"], device.get("os_type", "linux"))
         if not reachable:
             run["lines"].append("Device is unreachable (ping/TCP check failed). Power it on and retry.")
