@@ -7,10 +7,40 @@ services:
     container_name: syntrix-backend
     restart: unless-stopped
     # Host networking so Ansible reaches the college lab subnets directly.
+    # The API therefore listens on the HOST's port 8080 (uvicorn --port 8080 in
+    # the Dockerfile). A `ports: ["8080:8080"]` mapping is not allowed together
+    # with host networking, so there is none.
     network_mode: "host"
     env_file:
       - .env
+    environment:
+      # guacd runs on the same host network (see below), so it is reached on
+      # loopback. If you ever move backend to a bridge network, set
+      # GUACD_HOST=guacd instead and use the bridge variant noted below.
+      GUACD_HOST: 127.0.0.1
+      GUACD_PORT: "4822"
+    depends_on:
+      - guacd
     volumes:
       # Bind-mount this whole folder so edits to main.py/controllers/
       # playbooks/credentials take effect without a rebuild.
       - .:/app
+
+  # Apache Guacamole proxy daemon: speaks VNC (RFB, TCP 5900) to lab PCs and a simple text
+  # protocol to the backend's WebSocket tunnel (routers/remote_access.py).
+  #
+  # SECURITY: guacd has NO authentication. Because the backend uses
+  # network_mode: host, an "internal Docker network + expose" setup is not
+  # possible (the backend could not resolve the name `guacd`). Instead guacd
+  # shares the host network too and is told to bind to 127.0.0.1 ONLY, so it is
+  # never reachable from the LAN. Do not remove the `-b 127.0.0.1`.
+  #
+  # Bridge variant (only if backend is NOT on host networking):
+  #   remove network_mode + command below, add `expose: ["4822"]`, put both
+  #   services on one user-defined network, and set GUACD_HOST=guacd.
+  guacd:
+    image: guacamole/guacd:1.5.5
+    container_name: syntrix-guacd
+    restart: unless-stopped
+    network_mode: "host"
+    command: ["/opt/guacamole/sbin/guacd", "-b", "127.0.0.1", "-l", "4822", "-L", "info", "-f"]

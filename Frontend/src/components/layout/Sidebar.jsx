@@ -67,6 +67,12 @@ const NAV = [
 
 const STANDALONE = [
   {
+    to: '/remote-access',
+    label: 'Remote Access',
+    icon: MonitorIcon,
+    roles: ['hod', 'lab_incharge'],
+  },
+  {
     to: '/backup',
     label: 'Backup & Recovery',
     icon: BackupIcon,
@@ -498,7 +504,9 @@ export default function Sidebar({ profile: authProfile } = {}) {
           Quick access
         </div>
 
-        {STANDALONE.map((item) => (
+        {STANDALONE.filter(
+          (item) => !item.roles || item.roles.includes(authProfile?.role)
+        ).map((item) => (
           <StandaloneItem
             key={item.to}
             item={item}
@@ -831,6 +839,15 @@ function ShieldIcon({ color }) {
   return (
     <svg {...ic(color)} viewBox="0 0 24 24">
       <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+    </svg>
+  );
+}
+
+function MonitorIcon({ color }) {
+  return (
+    <svg {...ic(color)} viewBox="0 0 24 24">
+      <rect x="2" y="3" width="20" height="14" rx="2" />
+      <path d="M8 21h8M12 17v4" />
     </svg>
   );
 }

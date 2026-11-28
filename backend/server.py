@@ -20,7 +20,7 @@ The parent `jobs` row's overall status is derived from all its
 job_host_status rows.
 
 Run standalone:
-    uvicorn server:app --host 0.0.0.0 --port 8000
+    uvicorn server:app --host 0.0.0.0 --port 8080
 """
 
 import asyncio
@@ -100,6 +100,10 @@ import deployment_runner  # noqa: E402  (Software & File Deployment module)
 deployment_runner.configure(
     supabase, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, ping_host, rebuild_hosts_ini
 )
+
+from routers import remote_access  # noqa: E402  (Browser remote desktop / Guacamole)
+
+remote_access.configure(supabase, ping_host, rebuild_hosts_ini)
 
 
 # ---------------------------------------------------------------------------
@@ -906,6 +910,13 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# ---------------------------------------------------------------------------
+# Remote Desktop Access (REST + WebSocket tunnel to guacd)
+# ---------------------------------------------------------------------------
+
+app.include_router(remote_access.router, prefix="/api/remote-access", tags=["remote-access"])
 
 
 # ---------------------------------------------------------------------------

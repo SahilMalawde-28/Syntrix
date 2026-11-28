@@ -1,0 +1,356 @@
+---
+# Provision a VNC server (RFB, TCP 5900) so Apache Guacamole (guacd) can open a
+# machine's desktop from the browser. One playbook, two OS families:
+#   Windows 10/11 Home+Pro (WinRM) : TightVNC Server as a service (works at the lock screen)
+#   Debian/Ubuntu          (SSH)   : x11vnc on display :0   (TigerVNC fallback when there is no :0)
+# Idempotent - safe to run repeatedly.
+#
+# Variables (passed by routers/remote_access.py):
+#   target_hosts          inventory hostname to run against
+#   remote_os             "windows" | "linux"      (from devices.os_type)
+#   vnc_password          8-char VNC password (the VNC auth maximum). NEVER logged.
+#   vnc_reinstall         Windows: uninstall TightVNC first so a NEW password is applied
+#                         (the MSI only sets the password at install time)
+#   vnc_user              Linux account for the TigerVNC fallback only ("" otherwise)
+#   vnc_allowed_source    "any" or an IP/CIDR allowed to reach 5900 (recommended: the Syntrix host)
+#   tightvnc_msi_url      override to point at an internal mirror (offline labs)
+#   tightvnc_msi_sha256   optional pin for the MSI
+#
+# ansible.cfg sets become=True globally (sudo). That is wrong over WinRM, so the
+# Windows block sets become: false explicitly.
+- name: Syntrix - provision VNC remote desktop
+  hosts: "{{ target_hosts }}"
+  gather_facts: false
+  vars:
+    vnc_port: 5900
+    vnc_reinstall: false
+    vnc_user: ""
+    vnc_allowed_source: any
+    vnc_disable_wayland: true
+    tightvnc_msi_url: "https://www.tightvnc.com/download/2.8.85/tightvnc-2.8.85-gpl-setup-64bit.msi"
+    tightvnc_msi_sha256: ""
+    win_msi_path: 'C:\Windows\Temp\syntrix-tightvnc.msi'
+  tasks:
+    - name: Guard - a VNC password must be supplied
+      ansible.builtin.assert:
+        that:
+          - vnc_password is defined
+          - vnc_password | length == 8
+        fail_msg: "vnc_password must be exactly 8 characters (the VNC authentication limit)."
+        quiet: true
+      no_log: true
+
+    # ------------------------------------------------------------------ Windows
+    - name: Windows hosts (TightVNC)
+      when: remote_os == 'windows'
+      become: false
+      block:
+        - name: "[1/7] Download the TightVNC MSI"
+          ansible.windows.win_get_url:
+            url: "{{ tightvnc_msi_url }}"
+            dest: "{{ win_msi_path }}"
+            force: false
+            checksum: "{{ tightvnc_msi_sha256 | default(omit, true) }}"
+            checksum_algorithm: sha256
+
+        - name: "[2/7] Remove the existing TightVNC so the NEW Syntrix password is applied"
+          ansible.windows.win_package:
+            path: "{{ win_msi_path }}"
+            state: absent
+          when: vnc_reinstall | bool
+
+        - name: "[3/7] Install TightVNC Server (service, firewall exception, VNC auth, port {{ vnc_port }}, Ctrl+Alt+Del)"
+          ansible.windows.win_package:
+            path: "{{ win_msi_path }}"
+            state: present
+            # win_package already adds /qn /norestart for MSIs. TightVNC options are
+            # SET_x=1 + VALUE_OF_x=<value> PAIRS (a bare SET_x=0 does NOT set anything).
+            arguments:
+              - ADDLOCAL=Server
+              - SERVER_REGISTER_AS_SERVICE=1
+              - SERVER_ADD_FIREWALL_EXCEPTION=1
+              - SERVER_ALLOW_SAS=1
+              - SET_USEVNCAUTHENTICATION=1
+              - VALUE_OF_USEVNCAUTHENTICATION=1
+              - SET_PASSWORD=1
+              - "VALUE_OF_PASSWORD={{ vnc_password }}"
+              - SET_ACCEPTHTTPCONNECTIONS=1
+              - VALUE_OF_ACCEPTHTTPCONNECTIONS=0
+              - SET_RFBPORT=1
+              - "VALUE_OF_RFBPORT={{ vnc_port }}"
+          no_log: true     # the password is on this command line
+
+        - name: "[4/7] Verify the password was actually applied (TightVNC silent installs can skip it)"
+          ansible.windows.win_reg_stat:
+            path: 'HKLM:\SOFTWARE\TightVNC\Server'
+            name: Password
+          register: tvnc_pw
+
+        - name: Fail clearly if TightVNC has no password
+          ansible.builtin.fail:
+            msg: >-
+              TightVNC installed but no VNC password was stored (a known silent-install
+              quirk) - the server would refuse every connection. Run Prepare Host again;
+              if it repeats, set the password once by hand in the TightVNC service
+              configuration.
+          when: not (tvnc_pw.exists | default(false))
+
+        - name: "[5/7] TightVNC service - automatic start (runs before login, so the lock screen works)"
+          ansible.windows.win_service:
+            name: tvnserver
+            start_mode: auto
+            state: started
+
+        - name: "[6/7] Firewall - inbound TCP {{ vnc_port }} (Domain, Private, Public)"
+          community.windows.win_firewall_rule:
+            name: "Syntrix VNC (TCP-In)"
+            localport: "{{ vnc_port }}"
+            action: allow
+            direction: in
+            protocol: tcp
+            profiles: [domain, private, public]
+            remoteip: "{{ vnc_allowed_source }}"
+            state: present
+            enabled: true
+
+        - name: "[7/7] Verify port {{ vnc_port }} is listening"
+          ansible.windows.win_wait_for:
+            port: "{{ vnc_port }}"
+            state: started
+            timeout: 30
+
+        - name: Remove the downloaded installer
+          ansible.windows.win_file:
+            path: "{{ win_msi_path }}"
+            state: absent
+
+    # -------------------------------------------------------------------- Linux
+    - name: Linux hosts (x11vnc, TigerVNC fallback)
+      when: remote_os == 'linux'
+      become: true
+      block:
+        - name: Gather minimal facts (OS family)
+          ansible.builtin.setup:
+            gather_subset: [min]
+
+        - name: Guard - Debian/Ubuntu only
+          ansible.builtin.assert:
+            that: ansible_os_family == 'Debian'
+            fail_msg: "Unsupported OS family {{ ansible_os_family }} (Debian/Ubuntu required)."
+            quiet: true
+
+        - name: "Is an X11 display :0 present?"
+          ansible.builtin.stat:
+            path: /tmp/.X11-unix/X0
+          register: x_display0
+
+        - name: Decide the VNC backend
+          ansible.builtin.set_fact:
+            use_x11vnc: "{{ x_display0.stat.exists }}"
+
+        - name: "Backend chosen: {{ 'x11vnc on :0' if use_x11vnc | bool else 'TigerVNC (no X11 display :0 found)' }}"
+          ansible.builtin.debug:
+            msg: "{{ 'Sharing the existing X11 desktop.' if use_x11vnc | bool else 'No :0 display: starting a dedicated TigerVNC desktop on port 5900.' }}"
+
+        - name: "[1/6] Refresh apt cache"
+          ansible.builtin.apt:
+            update_cache: true
+            cache_valid_time: 3600
+
+        # ----- x11vnc path (shares the real desktop) -----------------------------
+        - name: x11vnc path
+          when: use_x11vnc | bool
+          block:
+            - name: "[2/6] Install x11vnc"
+              ansible.builtin.apt:
+                name: x11vnc
+                state: present
+
+            - name: "[3/6] Store the VNC password in /etc/x11vnc.pass"
+              ansible.builtin.command: "x11vnc -storepasswd {{ vnc_password }} /etc/x11vnc.pass"
+              no_log: true
+              register: x11vnc_pass
+
+            - name: Lock down /etc/x11vnc.pass (0600, root)
+              ansible.builtin.file:
+                path: /etc/x11vnc.pass
+                owner: root
+                group: root
+                mode: "0600"
+
+            - name: "[4/6] systemd unit x11vnc.service"
+              ansible.builtin.copy:
+                dest: /etc/systemd/system/x11vnc.service
+                owner: root
+                group: root
+                mode: "0644"
+                content: |
+                  [Unit]
+                  Description=Syntrix x11vnc (VNC for the X11 desktop)
+                  After=display-manager.service network-online.target
+                  Wants=network-online.target
+
+                  [Service]
+                  Type=simple
+                  ExecStart=/usr/bin/x11vnc -display :0 -auth guess -forever -loop -noxdamage -repeat -rfbauth /etc/x11vnc.pass -rfbport {{ vnc_port }} -shared
+                  Restart=always
+                  RestartSec=3
+
+                  [Install]
+                  WantedBy=multi-user.target
+              register: x11vnc_unit
+
+            - name: Make sure the TigerVNC fallback is not competing for port 5900
+              ansible.builtin.systemd:
+                name: syntrix-tigervnc
+                state: stopped
+                enabled: false
+              failed_when: false
+
+            - name: "[5/6] Enable and (re)start x11vnc"
+              ansible.builtin.systemd:
+                name: x11vnc
+                daemon_reload: true
+                enabled: true
+                state: "{{ 'restarted' if (x11vnc_unit.changed or x11vnc_pass.changed) else 'started' }}"
+
+            - name: Wayland blocks x11vnc - is GDM's config present?
+              ansible.builtin.stat:
+                path: /etc/gdm3/custom.conf
+              register: gdm_conf
+
+            - name: Disable Wayland in GDM (x11vnc can only capture an Xorg session)
+              ansible.builtin.lineinfile:
+                path: /etc/gdm3/custom.conf
+                regexp: '^#?\s*WaylandEnable\s*='
+                line: "WaylandEnable=false"
+                insertafter: '^\[daemon\]'
+                backup: true
+              register: wayland_off
+              when: gdm_conf.stat.exists and (vnc_disable_wayland | bool)
+
+            - name: Reboot (or log out and back in) needed
+              ansible.builtin.debug:
+                msg: >-
+                  Wayland was just disabled in /etc/gdm3/custom.conf. The change takes
+                  effect after the next reboot - until then the VNC screen may be black or
+                  show only X11 apps. Syntrix does NOT reboot the PC for you.
+              when: wayland_off is defined and wayland_off.changed | default(false)
+
+        # ----- TigerVNC fallback (no X11 display :0) -----------------------------
+        - name: TigerVNC fallback path
+          when: not (use_x11vnc | bool)
+          block:
+            - name: Guard - a Linux account is needed to own the VNC desktop
+              ansible.builtin.assert:
+                that: vnc_user | length > 0
+                fail_msg: >-
+                  There is no X11 display :0 on this PC, so a dedicated TigerVNC desktop is
+                  needed, and that needs an account to run as. Set devices.remote_username or
+                  REMOTE_ACCESS_LINUX_USERNAME and run Prepare Host again.
+                quiet: true
+
+            - name: Look up the account
+              ansible.builtin.getent:
+                database: passwd
+                key: "{{ vnc_user }}"
+
+            - name: "[2/6] Install TigerVNC (+ xfce4 if no desktop session exists)"
+              ansible.builtin.apt:
+                name: [tigervnc-standalone-server, tigervnc-common, xfce4]
+                state: present
+                install_recommends: false
+
+            - name: "[3/6] ~/.vnc for {{ vnc_user }}"
+              ansible.builtin.file:
+                path: "{{ getent_passwd[vnc_user][4] }}/.vnc"
+                state: directory
+                owner: "{{ vnc_user }}"
+                mode: "0700"
+
+            - name: Store the VNC password
+              ansible.builtin.shell: "vncpasswd -f > '{{ getent_passwd[vnc_user][4] }}/.vnc/passwd'"
+              args:
+                stdin: "{{ vnc_password }}"
+                executable: /bin/bash
+              no_log: true
+              register: tiger_pass
+
+            - name: Lock down the password file
+              ansible.builtin.file:
+                path: "{{ getent_passwd[vnc_user][4] }}/.vnc/passwd"
+                owner: "{{ vnc_user }}"
+                mode: "0600"
+
+            - name: xstartup -> xfce4
+              ansible.builtin.copy:
+                dest: "{{ getent_passwd[vnc_user][4] }}/.vnc/xstartup"
+                owner: "{{ vnc_user }}"
+                mode: "0755"
+                content: |
+                  #!/bin/sh
+                  unset SESSION_MANAGER
+                  unset DBUS_SESSION_BUS_ADDRESS
+                  exec startxfce4
+
+            - name: "[4/6] systemd unit syntrix-tigervnc.service (display :1 on port {{ vnc_port }})"
+              ansible.builtin.copy:
+                dest: /etc/systemd/system/syntrix-tigervnc.service
+                owner: root
+                group: root
+                mode: "0644"
+                content: |
+                  [Unit]
+                  Description=Syntrix TigerVNC desktop
+                  After=network-online.target
+                  Wants=network-online.target
+
+                  [Service]
+                  Type=simple
+                  User={{ vnc_user }}
+                  ExecStartPre=-/usr/bin/vncserver -kill :1
+                  ExecStart=/usr/bin/vncserver :1 -fg -localhost no -rfbport {{ vnc_port }} -geometry 1920x1080 -depth 24
+                  ExecStop=/usr/bin/vncserver -kill :1
+                  Restart=always
+                  RestartSec=3
+
+                  [Install]
+                  WantedBy=multi-user.target
+              register: tiger_unit
+
+            - name: Make sure x11vnc is not competing for port 5900
+              ansible.builtin.systemd:
+                name: x11vnc
+                state: stopped
+                enabled: false
+              failed_when: false
+
+            - name: "[5/6] Enable and (re)start TigerVNC"
+              ansible.builtin.systemd:
+                name: syntrix-tigervnc
+                daemon_reload: true
+                enabled: true
+                state: "{{ 'restarted' if (tiger_unit.changed or tiger_pass.changed) else 'started' }}"
+
+        # ----- firewall + verification (both paths) -------------------------------
+        - name: Is ufw active?
+          ansible.builtin.shell: "command -v ufw >/dev/null 2>&1 && ufw status | grep -q '^Status: active'"
+          register: ufw_active
+          changed_when: false
+          failed_when: false
+
+        - name: "[6/6] ufw - allow TCP {{ vnc_port }}"
+          community.general.ufw:
+            rule: allow
+            port: "{{ vnc_port | string }}"
+            proto: tcp
+            from_ip: "{{ vnc_allowed_source }}"
+          when: ufw_active.rc == 0
+
+        - name: Verify the VNC server is listening (ss -tlnp | grep 5900)
+          ansible.builtin.shell: "ss -tlnp | grep -q ':{{ vnc_port }} '"
+          register: listening
+          retries: 8
+          delay: 2
+          until: listening.rc == 0
+          changed_when: false

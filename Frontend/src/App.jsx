@@ -9,6 +9,7 @@ import Dashboard from './pages/Dashboard';
 import BackupPage from './pages/BackupPage';
 import InventoryPage from './pages/InventoryPage';
 import DeploymentsPage from './pages/DeploymentsPage';
+import RemoteAccess from './pages/RemoteAccess';
 import Login from './pages/Login';
 
 import {
@@ -244,6 +245,12 @@ export default function App() {
               <Route
                 path="/deployments"
                 element={<DeploymentsPage profile={profile} />}
+              />
+
+              {/* Remote Desktop Access */}
+              <Route
+                path="/remote-access"
+                element={<RemoteAccess profile={profile} />}
               />
 
               {/* Users */}
