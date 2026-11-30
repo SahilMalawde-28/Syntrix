@@ -22,8 +22,10 @@ import logging
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
@@ -56,6 +58,7 @@ logging.basicConfig(
 log = logging.getLogger("syntrix-backend")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+_db_lock = threading.Lock()
 
 sys.path.insert(0, AUTOMATION_ROOT)
 
@@ -69,6 +72,22 @@ def _noop_ping(*args: Any, **kwargs: Any) -> bool:
 
 def _noop_rebuild_hosts_ini(*args: Any, **kwargs: Any) -> None:
     return None
+
+
+def _probe_device_reachable(ip_or_host: str, os_type: str = "linux", timeout: float = 3.0) -> bool:
+    target = str(ip_or_host or "").strip()
+    if not target:
+        return False
+    if target.lower() in {"wsl_local", "win_local", "localhost", "127.0.0.1"}:
+        return True
+    ports = [5985, 5986] if str(os_type or "").strip().lower() == "windows" else [22]
+    for port in ports:
+        try:
+            with socket.create_connection((target, port), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _call_configure(fn: Any, candidates_by_name: dict[str, Any], fallback_positional: list[Any]) -> None:
@@ -130,7 +149,17 @@ _call_configure(
 
 from routers import backups  # noqa: E402
 
-backups.configure(supabase, ping_host)
+_call_configure(
+    backups.configure,
+    {
+        "sb": supabase,
+        "supabase": supabase,
+        "client": supabase,
+        "ping_host": _probe_device_reachable,
+        "ping": _probe_device_reachable,
+    },
+    [supabase, _probe_device_reachable],
+)
 
 _poll_now = asyncio.Event()
 _job_lock = asyncio.Lock()
@@ -270,7 +299,8 @@ def build_cli_args_for_host(job: dict[str, Any], hostname: str) -> list[str]:
 
 
 def _get_all_known_devices() -> list[dict[str, Any]]:
-    db_devices = (supabase.table("devices").select("*").execute().data) or []
+    with _db_lock:
+        db_devices = (supabase.table("devices").select("*").execute().data) or []
     db_by_host = {str(d.get("hostname") or "").strip(): d for d in db_devices if d.get("hostname")}
 
     ini_hosts = parse_hosts_ini()
@@ -526,14 +556,15 @@ def _update_device_online_state(
         if metrics.get("disk_percent") is not None:
             payload["disk_percent"] = metrics["disk_percent"]
 
-    if device.get("id"):
-        supabase.table("devices").update(payload).eq("id", device["id"]).execute()
-    else:
-        existing = supabase.table("devices").select("id").eq("hostname", hostname).execute().data or []
-        if existing:
-            supabase.table("devices").update(payload).eq("hostname", hostname).execute()
+    with _db_lock:
+        if device.get("id"):
+            supabase.table("devices").update(payload).eq("id", device["id"]).execute()
         else:
-            supabase.table("devices").insert(payload).execute()
+            existing = supabase.table("devices").select("id").eq("hostname", hostname).execute().data or []
+            if existing:
+                supabase.table("devices").update(payload).eq("hostname", hostname).execute()
+            else:
+                supabase.table("devices").insert(payload).execute()
 
     return {
         "hostname": hostname,
@@ -586,11 +617,43 @@ def _classify_host_execution(output_log: str, exit_code: int) -> str:
     return "success" if exit_code == 0 else "failed"
 
 
-def _current_device_online(hostname: str, fallback: bool) -> bool:
-    rows = supabase.table("devices").select("is_online").eq("hostname", hostname).limit(1).execute().data or []
-    if rows and rows[0].get("is_online") is not None:
-        return bool(rows[0]["is_online"])
-    return bool(fallback)
+def _persist_host_result(
+    job_id: str,
+    hostname: str,
+    status: str,
+    output_log: str,
+    metrics: dict[str, float | None],
+    fallback_online: bool,
+) -> None:
+    with _db_lock:
+        rows = supabase.table("devices").select("is_online").eq("hostname", hostname).limit(1).execute().data or []
+        if rows and rows[0].get("is_online") is not None:
+            current_online = bool(rows[0]["is_online"])
+        else:
+            current_online = bool(fallback_online)
+
+        dev_update: dict[str, Any] = {
+            "is_online": True if status == "success" else (False if status == "queued_offline" else current_online),
+            "last_seen": datetime.now(timezone.utc).isoformat(),
+        }
+        if metrics["cpu_percent"] is not None:
+            dev_update["cpu_percent"] = metrics["cpu_percent"]
+        if metrics["ram_percent"] is not None:
+            dev_update["ram_percent"] = metrics["ram_percent"]
+        if metrics["disk_percent"] is not None:
+            dev_update["disk_percent"] = metrics["disk_percent"]
+        supabase.table("devices").update(dev_update).eq("hostname", hostname).execute()
+
+        supabase.table("job_host_status").upsert(
+            {
+                "job_id": job_id,
+                "hostname": hostname,
+                "status": status,
+                "output": output_log,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            },
+            on_conflict="job_id,hostname",
+        ).execute()
 
 
 async def _dispatch_host(job: dict[str, Any], device: dict[str, Any]) -> str:
@@ -601,67 +664,54 @@ async def _dispatch_host(job: dict[str, Any], device: dict[str, Any]) -> str:
     log.info("Job %s -> %s [host=%s]", job_id, shlex.join([PYTHON_BIN, *cli_args]), hostname)
     output_log, exit_code = await asyncio.to_thread(_execute_subprocess, cli_args, JOB_TIMEOUT_SECONDS)
     status = _classify_host_execution(output_log, exit_code)
-
     metrics = _parse_metrics(output_log, hostname)
-    current_online = await asyncio.to_thread(_current_device_online, hostname, bool(device.get("is_online")))
-    dev_update: dict[str, Any] = {
-        "is_online": True if status == "success" else (False if status == "queued_offline" else current_online),
-        "last_seen": datetime.now(timezone.utc).isoformat(),
-    }
-    if metrics["cpu_percent"] is not None:
-        dev_update["cpu_percent"] = metrics["cpu_percent"]
-    if metrics["ram_percent"] is not None:
-        dev_update["ram_percent"] = metrics["ram_percent"]
-    if metrics["disk_percent"] is not None:
-        dev_update["disk_percent"] = metrics["disk_percent"]
-    supabase.table("devices").update(dev_update).eq("hostname", hostname).execute()
 
-    supabase.table("job_host_status").upsert(
-        {
-            "job_id": job_id,
-            "hostname": hostname,
-            "status": status,
-            "output": output_log,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        },
-        on_conflict="job_id,hostname",
-    ).execute()
+    await asyncio.to_thread(
+        _persist_host_result,
+        job_id,
+        hostname,
+        status,
+        output_log,
+        metrics,
+        bool(device.get("is_online")),
+    )
     return status
 
 
 def _finalize_job_status(job_id: str) -> None:
-    rows = (
-        supabase.table("job_host_status")
-        .select("*")
-        .eq("job_id", job_id)
-        .execute()
-        .data
-        or []
-    )
-    if not rows:
-        return
+    with _db_lock:
+        rows = (
+            supabase.table("job_host_status")
+            .select("*")
+            .eq("job_id", job_id)
+            .execute()
+            .data
+            or []
+        )
+        if not rows:
+            return
 
-    statuses = [str(r.get("status") or "").lower() for r in rows]
-    if any(s == "failed" for s in statuses):
-        overall = "failed"
-    elif any(s == "queued_offline" for s in statuses):
-        overall = "partial" if any(s == "success" for s in statuses) else "queued_offline"
-    else:
-        overall = "completed"
+        statuses = [str(r.get("status") or "").lower() for r in rows]
+        if any(s == "failed" for s in statuses):
+            overall = "failed"
+        elif any(s == "queued_offline" for s in statuses):
+            overall = "partial" if any(s == "success" for s in statuses) else "queued_offline"
+        else:
+            overall = "completed"
 
-    aggregated = "\n\n".join(
-        f"=== {r['hostname']} [{r['status']}] ===\n{r.get('output') or ''}"
-        for r in rows
-    )
+        aggregated = "\n\n".join(
+            f"=== {r['hostname']} [{r['status']}] ===\n{r.get('output') or ''}"
+            for r in rows
+        )
 
-    supabase.table("jobs").update(
-        {
-            "status": overall,
-            "output_log": aggregated,
-            "finished_at": datetime.now(timezone.utc).isoformat(),
-            "exit_code": 0 if overall == "completed" else 1,
-        }
-    ).eq("id", job_id).execute()
+        supabase.table("jobs").update(
+            {
+                "status": overall,
+                "output_log": aggregated,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "exit_code": 0 if overall == "completed" else 1,
+            }
+        ).eq("id", job_id).execute()
 
 
 async def replay_queued_offline_for_hosts(online_hostnames: list[str]) -> int:
@@ -670,16 +720,17 @@ async def replay_queued_offline_for_hosts(online_hostnames: list[str]) -> int:
         return 0
 
     async with _job_lock:
-        queued_rows = (
-            supabase.table("job_host_status")
-            .select("*")
-            .eq("status", "queued_offline")
-            .in_("hostname", clean_hosts)
-            .order("updated_at")
-            .execute()
-            .data
-            or []
-        )
+        with _db_lock:
+            queued_rows = (
+                supabase.table("job_host_status")
+                .select("*")
+                .eq("status", "queued_offline")
+                .in_("hostname", clean_hosts)
+                .order("updated_at")
+                .execute()
+                .data
+                or []
+            )
         if not queued_rows:
             return 0
 
@@ -698,7 +749,8 @@ async def replay_queued_offline_for_hosts(online_hostnames: list[str]) -> int:
             if not job_id or not hostname:
                 continue
 
-            job_rows = supabase.table("jobs").select("*").eq("id", job_id).limit(1).execute().data or []
+            with _db_lock:
+                job_rows = supabase.table("jobs").select("*").eq("id", job_id).limit(1).execute().data or []
             if not job_rows:
                 continue
             job = job_rows[0]
@@ -706,12 +758,13 @@ async def replay_queued_offline_for_hosts(online_hostnames: list[str]) -> int:
             if str(job.get("domain") or "").strip().lower() == "deploy":
                 continue
 
-            supabase.table("job_host_status").update(
-                {
-                    "status": "running",
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }
-            ).eq("job_id", job_id).eq("hostname", hostname).execute()
+            with _db_lock:
+                supabase.table("job_host_status").update(
+                    {
+                        "status": "running",
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                ).eq("job_id", job_id).eq("hostname", hostname).execute()
 
             await _dispatch_host(job, {"hostname": hostname, "is_online": True})
             affected_job_ids.add(job_id)
@@ -784,37 +837,40 @@ async def run_job(job: dict[str, Any]) -> None:
 
     async with _job_lock:
         try:
-            supabase.table("jobs").update(
-                {
-                    "status": "running",
-                    "started_at": datetime.now(timezone.utc).isoformat(),
-                }
-            ).eq("id", job_id).execute()
+            with _db_lock:
+                supabase.table("jobs").update(
+                    {
+                        "status": "running",
+                        "started_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                ).eq("id", job_id).execute()
 
             devices = await asyncio.to_thread(resolve_target_devices, job.get("target") or "all")
 
             if not devices:
-                supabase.table("jobs").update(
-                    {
-                        "status": "failed",
-                        "output_log": f"No devices matched target '{job.get('target')}'.",
-                        "exit_code": 1,
-                        "finished_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                ).eq("id", job_id).execute()
+                with _db_lock:
+                    supabase.table("jobs").update(
+                        {
+                            "status": "failed",
+                            "output_log": f"No devices matched target '{job.get('target')}'.",
+                            "exit_code": 1,
+                            "finished_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    ).eq("id", job_id).execute()
                 return
 
-            for d in devices:
-                supabase.table("job_host_status").upsert(
-                    {
-                        "job_id": job_id,
-                        "hostname": d["hostname"],
-                        "status": "pending",
-                    },
-                    on_conflict="job_id,hostname",
-                ).execute()
+            with _db_lock:
+                for d in devices:
+                    supabase.table("job_host_status").upsert(
+                        {
+                            "job_id": job_id,
+                            "hostname": d["hostname"],
+                            "status": "pending",
+                        },
+                        on_conflict="job_id,hostname",
+                    ).execute()
 
-            sem = asyncio.Semaphore(HOST_WORKERS)
+            sem = asyncio.Semaphore(max(1, HOST_WORKERS))
 
             async def _bounded_dispatch(dev: dict[str, Any]) -> None:
                 async with sem:
@@ -825,32 +881,36 @@ async def run_job(job: dict[str, Any]) -> None:
 
         except Exception as exc:
             log.exception("Job %s crashed", job_id)
-            supabase.table("jobs").update(
-                {
-                    "status": "failed",
-                    "output_log": f"Backend error: {exc}",
-                    "finished_at": datetime.now(timezone.utc).isoformat(),
-                }
-            ).eq("id", job_id).execute()
+            with _db_lock:
+                supabase.table("jobs").update(
+                    {
+                        "status": "failed",
+                        "output_log": f"Backend error: {exc}",
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                ).eq("id", job_id).execute()
 
 
 async def poll_loop() -> None:
     log.info("Polling Supabase jobs table every %.0fs", POLL_INTERVAL_SECONDS)
     while True:
         try:
-            pending_jobs = (
-                supabase.table("jobs")
-                .select("*")
-                .eq("status", "pending")
-                .neq("domain", "telemetry")
-                .order("created_at")
-                .limit(1)
-                .execute()
-                .data
-                or []
-            )
+            with _db_lock:
+                pending_jobs = (
+                    supabase.table("jobs")
+                    .select("*")
+                    .eq("status", "pending")
+                    .neq("domain", "telemetry")
+                    .order("created_at")
+                    .limit(1)
+                    .execute()
+                    .data
+                    or []
+                )
             if pending_jobs:
                 await run_job(pending_jobs[0])
+        except asyncio.CancelledError:
+            raise
         except Exception:
             log.exception("Error while polling jobs table")
 
@@ -867,6 +927,8 @@ async def reachability_loop() -> None:
     while True:
         try:
             await check_reachability("all")
+        except asyncio.CancelledError:
+            raise
         except Exception:
             log.exception("Error during background reachability check")
         await asyncio.sleep(REACHABILITY_INTERVAL_SECONDS)
@@ -880,11 +942,12 @@ async def lifespan(app: FastAPI):
     deploy_cleanup_task = asyncio.create_task(deployment_runner.cleanup_loop())
     await asyncio.to_thread(backups.recover_interrupted)
 
-    yield
-
-    poll_task.cancel()
-    reach_task.cancel()
-    deploy_cleanup_task.cancel()
+    try:
+        yield
+    finally:
+        for task in (poll_task, reach_task, deploy_cleanup_task):
+            task.cancel()
+        await asyncio.gather(poll_task, reach_task, deploy_cleanup_task, return_exceptions=True)
 
 
 app = FastAPI(title="Syntrix Cloud Backend", lifespan=lifespan)
@@ -942,7 +1005,8 @@ async def inventory_preview() -> dict[str, str]:
 
 @app.post("/jobs/{job_id}/run-now")
 async def run_now(job_id: str) -> dict[str, str]:
-    job = supabase.table("jobs").select("*").eq("id", job_id).single().execute().data
+    with _db_lock:
+        job = supabase.table("jobs").select("*").eq("id", job_id).single().execute().data
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     if job["status"] != "pending":
