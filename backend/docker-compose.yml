@@ -17,6 +17,9 @@ services:
       - guacd
     volumes:
       - .:/app
+      # Persistent backup vault: versioned .tar.gz/.zip archives survive container
+      # rebuilds. Nested inside the .:/app bind mount, so it shadows ./storage/backups.
+      - syntrix_backups:/app/storage/backups
 
   # Apache Guacamole proxy daemon: speaks VNC/RDP to lab PCs and connects to
   # backend's remote_access WebSocket tunnel on loopback 127.0.0.1:4822.
@@ -26,3 +29,6 @@ services:
     restart: unless-stopped
     network_mode: "host"
     command: ["/opt/guacamole/sbin/guacd", "-b", "127.0.0.1", "-l", "4822", "-L", "info", "-f"]
+
+volumes:
+  syntrix_backups:

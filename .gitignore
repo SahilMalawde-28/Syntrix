@@ -86,3 +86,5 @@ ehthumbs.db
 .idea/
 *.swp
 *.swo
+# Backup vault (archives of lab PCs - never commit)
+backend/storage/

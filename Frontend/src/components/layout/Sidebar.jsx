@@ -49,6 +49,12 @@ const STANDALONE = [
     icon: MonitorIcon,
   },
   {
+    to: '/backups',
+    label: 'Versioned Backups',
+    icon: HistoryIcon,
+    roles: ['hod', 'lab_incharge'],
+  },
+  {
     to: '/backup',
     label: 'Backup & Recovery',
     icon: BackupIcon,
@@ -513,6 +519,16 @@ function MonitorIcon({ color }) {
     <svg {...ic(color)} viewBox="0 0 24 24">
       <rect x="2" y="3" width="20" height="14" rx="2" />
       <path d="M8 21h8M12 17v4" />
+    </svg>
+  );
+}
+
+function HistoryIcon({ color }) {
+  return (
+    <svg {...ic(color)} viewBox="0 0 24 24">
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <polyline points="3 3 3 8 8 8" />
+      <polyline points="12 7 12 12 15 14" />
     </svg>
   );
 }

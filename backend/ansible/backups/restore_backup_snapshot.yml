@@ -1,0 +1,124 @@
+---
+# Push a stored backup version onto a target machine (the source PC or a different PC of
+# the same OS family). Before anything is overwritten the target writes a PRE-RESTORE
+# CHECKPOINT of the files it is about to replace.
+#
+# Variables (passed by routers/backups.py):
+#   target_hosts             inventory hostname of the TARGET
+#   backup_os                "linux" | "windows"     (must match the archive's OS)
+#   restore_id               short unique id for this run
+#   archive_path             absolute path of the archive in the Syntrix vault (controller side)
+#   restore_files            true/false  - user folders and files
+#   restore_system_settings  true/false  - /etc configs, firewall rules, env vars ...
+#   skip_paths               machine-specific paths left alone (e.g. /etc/fstab when cloning)
+#
+# Linux : files go back with their mode; home content is remapped to the TARGET user's home;
+#         sshd_config is validated with `sshd -t` first; ssh/ufw/systemd are reloaded.
+# Windows: %USERPROFILE% is remapped; firewall rules are imported; env vars are merged.
+- name: Syntrix - restore backup snapshot
+  hosts: "{{ target_hosts }}"
+  gather_facts: false
+  vars:
+    restore_files: true
+    restore_system_settings: true
+    skip_paths: []
+  tasks:
+    - name: Guard - required variables
+      ansible.builtin.assert:
+        that:
+          - restore_id is defined
+          - backup_os in ['linux', 'windows']
+          - archive_path is defined
+        fail_msg: "restore_id, backup_os and archive_path are required."
+        quiet: true
+
+    - name: Guard - the archive exists in the vault
+      ansible.builtin.stat:
+        path: "{{ archive_path }}"
+      delegate_to: localhost
+      become: false
+      register: vault_archive
+    - name: Guard - fail when missing
+      ansible.builtin.assert:
+        that: vault_archive.stat.exists
+        fail_msg: "Archive not found in the vault: {{ archive_path }}"
+        quiet: true
+
+    # ------------------------------------------------------------------ Linux
+    - name: Linux restore
+      when: backup_os == 'linux'
+      block:
+        - name: "[1/5] Resolve the target account / home"
+          ansible.builtin.shell: 'getent passwd "{{ ansible_user | default("root", true) }}" | cut -d: -f6'
+          register: tgt_home
+          changed_when: false
+
+        - name: "[2/5] Transfer the archive to the target"
+          ansible.builtin.copy:
+            src: "{{ archive_path }}"
+            dest: "/tmp/syntrix_restore_{{ restore_id }}.tar.gz"
+            mode: "0600"
+
+        - name: "[3/5] Write restore parameters"
+          ansible.builtin.copy:
+            dest: "/tmp/syntrix_restore_{{ restore_id }}.params.json"
+            mode: "0600"
+            content: "{{ {'restore_id': restore_id, 'archive': '/tmp/syntrix_restore_' ~ restore_id ~ '.tar.gz', 'home': (tgt_home.stdout | trim) or '/root', 'target_user': ansible_user | default('root', true), 'restore_files': restore_files | bool, 'restore_system_settings': restore_system_settings | bool, 'skip_paths': skip_paths} | to_json }}"
+
+        - name: "[4/5] Checkpoint, extract, apply, validate, reload"
+          ansible.builtin.script:
+            cmd: "restore_linux.py /tmp/syntrix_restore_{{ restore_id }}.params.json"
+            executable: python3
+          register: restore_run
+          changed_when: true
+
+        - name: Restore summary
+          ansible.builtin.debug:
+            msg: "{{ restore_run.stdout_lines }}"
+      always:
+        - name: "[5/5] Clean up temporary files on the target"
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - "/tmp/syntrix_restore_{{ restore_id }}.tar.gz"
+            - "/tmp/syntrix_restore_{{ restore_id }}.params.json"
+            - "/tmp/syntrix_restore_{{ restore_id }}"
+
+    # ---------------------------------------------------------------- Windows
+    - name: Windows restore
+      when: backup_os == 'windows'
+      become: false
+      block:
+        - name: "[1/5] Locate the temp directory"
+          ansible.windows.win_shell: Write-Output $env:TEMP
+          register: tgt_tmp
+          changed_when: false
+
+        - name: "[2/5] Transfer the archive to the target"
+          ansible.windows.win_copy:
+            src: "{{ archive_path }}"
+            dest: "{{ tgt_tmp.stdout | trim }}\\syntrix_restore_{{ restore_id }}.zip"
+
+        - name: "[3/5] Write restore parameters"
+          ansible.windows.win_copy:
+            dest: "{{ tgt_tmp.stdout | trim }}\\syntrix_restore_{{ restore_id }}.params.json"
+            content: "{{ {'restore_id': restore_id, 'archive': (tgt_tmp.stdout | trim) ~ '\\syntrix_restore_' ~ restore_id ~ '.zip', 'restore_files': restore_files | bool, 'restore_system_settings': restore_system_settings | bool, 'skip_paths': skip_paths} | to_json }}"
+
+        - name: "[4/5] Checkpoint, extract, apply, import"
+          ansible.builtin.script:
+            cmd: "restore_windows.ps1 \"{{ tgt_tmp.stdout | trim }}\\syntrix_restore_{{ restore_id }}.params.json\""
+          register: restore_run
+          changed_when: true
+
+        - name: Restore summary
+          ansible.builtin.debug:
+            msg: "{{ restore_run.stdout_lines }}"
+      always:
+        - name: "[5/5] Clean up temporary files on the target"
+          ansible.windows.win_file:
+            path: "{{ tgt_tmp.stdout | default('C:\\Windows\\Temp') | trim }}\\syntrix_restore_{{ restore_id }}{{ item }}"
+            state: absent
+          loop:
+            - ".zip"
+            - ".params.json"

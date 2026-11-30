@@ -128,6 +128,10 @@ _call_configure(
     [supabase, _noop_ping, _noop_rebuild_hosts_ini],
 )
 
+from routers import backups  # noqa: E402
+
+backups.configure(supabase, ping_host)
+
 _poll_now = asyncio.Event()
 _job_lock = asyncio.Lock()
 
@@ -874,6 +878,7 @@ async def lifespan(app: FastAPI):
     reach_task = asyncio.create_task(reachability_loop())
     await asyncio.to_thread(deployment_runner.recover_interrupted)
     deploy_cleanup_task = asyncio.create_task(deployment_runner.cleanup_loop())
+    await asyncio.to_thread(backups.recover_interrupted)
 
     yield
 
@@ -892,6 +897,12 @@ app.add_middleware(
 )
 
 app.include_router(remote_access.router, prefix="/api/remote-access", tags=["remote-access"])
+
+# ---------------------------------------------------------------------------
+# Versioned backups (snapshots v1, v2 ... + diff + one-click restore)
+# ---------------------------------------------------------------------------
+
+app.include_router(backups.router, prefix="/api/backups", tags=["backups"])
 
 
 class ReachabilityRequest(BaseModel):
