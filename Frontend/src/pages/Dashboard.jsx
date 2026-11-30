@@ -6,9 +6,8 @@ import { CardHeader, StatusDot, CountUp, ProgressBar, MeshTexture } from '../com
 import GaugeRing from '../components/ui/GaugeRing';
 import { supabase } from '../api/client';
 
-const DASHBOARD_STATE_KEY = 'syntrix_dashboard_state_v8';
-const LAST_TELEMETRY_ENQUEUE_KEY = 'syntrix_last_telemetry_enqueue_ms_v2';
-const TELEMETRY_INTERVAL_MS = 600000; // 10 minutes
+const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8080';
+const DASHBOARD_STATE_KEY = 'syntrix_dashboard_state_v9';
 
 function readDashboardState() {
   try {
@@ -27,31 +26,13 @@ function writeDashboardState(next) {
   }
 }
 
-function readLastTelemetryEnqueueMs() {
-  try {
-    const raw = localStorage.getItem(LAST_TELEMETRY_ENQUEUE_KEY);
-    const parsed = Number(raw);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function writeLastTelemetryEnqueueMs(ms) {
-  try {
-    localStorage.setItem(LAST_TELEMETRY_ENQUEUE_KEY, String(ms));
-  } catch {
-    // Ignore storage errors
-  }
-}
-
 function isLocalDevice(device) {
   const h = String(device?.hostname || '').trim().toLowerCase();
   const ip = String(device?.ip_address || '').trim().toLowerCase();
   return h === 'wsl_local' || h === 'win_local' || ip === 'localhost' || ip === '127.0.0.1';
 }
 
-let telemetryCache = {
+let dashboardCache = {
   nodes: [],
   jobs: [],
   activity: [],
@@ -91,7 +72,7 @@ function StatusBadge({ status }) {
     bg = 'rgba(239, 68, 68, 0.22)';
     border = 'rgba(248, 113, 113, 0.6)';
     if (norm === 'off') text = 'OFFLINE';
-  } else if (norm === 'partial' || norm === 'queued_offline' || norm === 'warn') {
+  } else if (norm === 'partial' || norm === 'warn') {
     fg = '#fbbf24';
     bg = 'rgba(245, 158, 11, 0.22)';
     border = 'rgba(251, 191, 36, 0.6)';
@@ -129,15 +110,16 @@ export default function Dashboard() {
   const savedUi = readDashboardState();
 
   const isFetchingRef = useRef(false);
-  const isEnqueueingRef = useRef(false);
   const refreshVersion = useRef(0);
 
-  const [nodes, setNodes] = useState(telemetryCache.nodes);
-  const [jobs, setJobs] = useState(telemetryCache.jobs);
-  const [activity, setActivity] = useState(telemetryCache.activity);
-  const [tasks, setTasks] = useState(telemetryCache.tasks);
-  const [lastSynced, setLastSynced] = useState(telemetryCache.lastSynced);
-  const [loading, setLoading] = useState(telemetryCache.nodes.length === 0);
+  const [nodes, setNodes] = useState(dashboardCache.nodes);
+  const [jobs, setJobs] = useState(dashboardCache.jobs);
+  const [activity, setActivity] = useState(dashboardCache.activity);
+  const [tasks, setTasks] = useState(dashboardCache.tasks);
+  const [lastSynced, setLastSynced] = useState(dashboardCache.lastSynced);
+  const [loading, setLoading] = useState(dashboardCache.nodes.length === 0);
+  const [checkingAll, setCheckingAll] = useState(false);
+  const [pingingHost, setPingingHost] = useState(null);
   const [actionNotice, setActionNotice] = useState(savedUi?.actionNotice || null);
 
   const [statusFilter, setStatusFilter] = useState(savedUi?.statusFilter || 'all');
@@ -167,6 +149,7 @@ export default function Dashboard() {
         supabase
           .from('jobs')
           .select('id, domain, action, target, target_lab, status, created_at, started_at, finished_at')
+          .neq('domain', 'telemetry')
           .order('created_at', { ascending: false })
           .limit(20),
       ]);
@@ -176,11 +159,7 @@ export default function Dashboard() {
       if (requestVersion !== refreshVersion.current) return;
 
       const devices = devicesResult.data || [];
-      const jobRows = (jobsResult.data || []).map((job) =>
-        String(job.domain || '').trim().toLowerCase() === 'telemetry' && job.status === 'partial'
-          ? { ...job, status: 'completed' }
-          : job
-      );
+      const jobRows = jobsResult.data || [];
 
       const mappedNodes = devices.map((device) => {
         const online = isLocalDevice(device) ? true : Boolean(device.is_online);
@@ -213,17 +192,17 @@ export default function Dashboard() {
           status: job.status,
         }));
 
-      const latestTelemetry = devices
+      const latestSeen = devices
         .map((device) => device.last_seen)
         .filter(Boolean)
         .sort()
         .at(-1);
 
-      const syncedLabel = latestTelemetry
-        ? new Date(latestTelemetry).toLocaleTimeString()
+      const syncedLabel = latestSeen
+        ? new Date(latestSeen).toLocaleTimeString()
         : new Date().toLocaleTimeString();
 
-      telemetryCache = {
+      dashboardCache = {
         nodes: mappedNodes,
         jobs: jobRows,
         activity: mappedActivity,
@@ -249,99 +228,56 @@ export default function Dashboard() {
     }
   }, []);
 
-  const enqueueTelemetryJob = useCallback(async ({ forceManual = false } = {}) => {
-    if (isEnqueueingRef.current) return;
-    isEnqueueingRef.current = true;
-    const requestVersion = refreshVersion.current;
+  const runReachabilityCheck = useCallback(async (target = 'all') => {
+    const isSingle = target !== 'all';
+    if (isSingle) {
+      setPingingHost(target);
+    } else {
+      setCheckingAll(true);
+    }
 
     try {
-      const { data: activeJobs, error: activeErr } = await supabase
-        .from('jobs')
-        .select('id, status')
-        .eq('domain', 'telemetry')
-        .eq('action', 'get-stats')
-        .in('status', ['pending', 'running'])
-        .limit(1);
-
-      if (activeErr) {
-        throw new Error(activeErr.message);
+      const res = await fetch(`${BACKEND_URL}/api/reachability/check`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target }),
+      });
+      if (!res.ok) {
+        throw new Error(`Reachability check failed (${res.status})`);
       }
+      const data = await res.json();
+      await loadDashboardState();
 
-      if (activeJobs && activeJobs.length > 0) {
-        if (requestVersion !== refreshVersion.current) return;
-        if (forceManual) {
-          setActionNotice({
-            ok: true,
-            text: `Telemetry job (${String(activeJobs[0].id).slice(0, 8)}...) is already ${activeJobs[0].status}.`,
-            at: new Date().toLocaleTimeString(),
-          });
-        }
-        return;
-      }
-
-      const nowMs = Date.now();
-      const lastEnqueueMs = readLastTelemetryEnqueueMs();
-      const elapsedMs = nowMs - lastEnqueueMs;
-
-      if (!forceManual && lastEnqueueMs > 0 && elapsedMs < TELEMETRY_INTERVAL_MS) {
-        return;
-      }
-
-      const { data, error } = await supabase
-        .from('jobs')
-        .insert({
-          domain: 'telemetry',
-          action: 'get-stats',
-          target: 'all',
-          target_lab: 'all',
-          params: { target: 'all' },
-          status: 'pending',
-        })
-        .select('id, status')
-        .single();
-
-      if (error) {
-        console.error('Supabase insert error on jobs:', error);
-        throw new Error(error.message);
-      }
-      if (requestVersion !== refreshVersion.current) return;
-
-      writeLastTelemetryEnqueueMs(nowMs);
       setActionNotice({
         ok: true,
-        text: `${forceManual ? 'Manual Sync' : 'Scheduled 10m'} telemetry job (${String(data?.id || '').slice(0, 8)}...) queued for "all".`,
+        text: isSingle
+          ? `Pinged ${target}: ${data.online > 0 ? 'ONLINE' : 'OFFLINE'}.`
+          : `Reachability check complete: ${data.online} online, ${data.offline} offline.`,
         at: new Date().toLocaleTimeString(),
       });
     } catch (err) {
-      if (requestVersion === refreshVersion.current) {
-        console.error('Error creating telemetry job:', err);
-        setActionNotice({
-          ok: false,
-          text: `Telemetry insert failed: ${err.message}`,
-          at: new Date().toLocaleTimeString(),
-        });
-      }
+      setActionNotice({
+        ok: false,
+        text: `Ping failed for ${target}: ${err.message}`,
+        at: new Date().toLocaleTimeString(),
+      });
     } finally {
-      isEnqueueingRef.current = false;
-      if (requestVersion === refreshVersion.current) {
-        await loadDashboardState();
+      if (isSingle) {
+        setPingingHost(null);
+      } else {
+        setCheckingAll(false);
       }
     }
   }, [loadDashboardState]);
 
   useEffect(() => {
     loadDashboardState();
-    enqueueTelemetryJob({ forceManual: false });
     const refreshInterval = setInterval(loadDashboardState, 15000);
-    const telemetryInterval = setInterval(() => {
-      enqueueTelemetryJob({ forceManual: false });
-    }, TELEMETRY_INTERVAL_MS);
     return () => {
       clearInterval(refreshInterval);
-      clearInterval(telemetryInterval);
       refreshVersion.current += 1;
     };
-  }, [loadDashboardState, enqueueTelemetryJob]);
+  }, [loadDashboardState]);
 
   const totalNodes = nodes.length;
   const onlineNodes = nodes.filter((n) => n.status === 'online').length;
@@ -349,6 +285,7 @@ export default function Dashboard() {
 
   const cpuSamples = nodes.map((n) => n.cpu).filter((v) => v !== null);
   const ramSamples = nodes.map((n) => n.ram).filter((v) => v !== null);
+  const diskSamples = nodes.map((n) => n.disk).filter((v) => v !== null);
 
   const avgCpu = cpuSamples.length > 0
     ? Math.round(cpuSamples.reduce((acc, curr) => acc + curr, 0) / cpuSamples.length)
@@ -397,13 +334,13 @@ export default function Dashboard() {
             Syntrix Operations Dashboard
           </h1>
           <p style={{ fontSize: 11, color: 'rgba(255,255,255,0.4)', margin: '2px 0 0 0' }}>
-            Supabase fleet telemetry (every 10 min or manual Sync Now) & job queue status
+            Direct ping / win_ping reachability & Supabase device metrics
           </p>
         </div>
 
         <div className="flex items-center gap-3 flex-wrap">
           <div style={{ fontSize: 10.5, color: 'rgba(255,255,255,0.35)', textAlign: 'right' }}>
-            Last Telemetry: <span style={{ color: '#efefed', fontWeight: 600 }}>{lastSynced || 'Loading...'}</span>
+            Last Updated: <span style={{ color: '#efefed', fontWeight: 600 }}>{lastSynced || 'Loading...'}</span>
           </div>
 
           <button
@@ -415,22 +352,20 @@ export default function Dashboard() {
           </button>
 
           <button
-            onClick={() => enqueueTelemetryJob({ forceManual: true })}
-            disabled={loading}
+            onClick={() => runReachabilityCheck('all')}
+            disabled={checkingAll || loading}
             className="flex items-center gap-2 px-3 py-1.5 rounded-[7px] border cursor-pointer transition-all"
             style={{
-              background: loading ? 'rgba(255,255,255,0.03)' : 'rgba(77,155,255,0.12)',
+              background: checkingAll ? 'rgba(255,255,255,0.03)' : 'rgba(77,155,255,0.12)',
               borderColor: 'rgba(77,155,255,0.3)',
               color: '#4d9bff',
               fontSize: 11,
               fontWeight: 600,
             }}
-            title="Queue a telemetry job now if none is currently pending/running and refresh"
+            title="Ping / win_ping all devices directly and update is_online in Supabase"
           >
-            <span style={{ display: 'inline-block', transform: loading ? 'rotate(360deg)' : 'none', transition: 'transform 0.8s linear' }}>
-              🔄
-            </span>
-            {loading ? 'Syncing...' : 'Sync Now'}
+            <span>📡</span>
+            {checkingAll ? 'Checking...' : 'Check Online'}
           </button>
         </div>
       </div>
@@ -450,8 +385,8 @@ export default function Dashboard() {
         {[
           { label: 'Total Managed Devices', value: totalNodes, sub: `${offNodes} Offline`, color: '#4d9bff', icon: '🖥' },
           { label: 'Online & Active', value: onlineNodes, sub: `${healthPercentage}% Health`, color: '#17c97c', icon: '📡' },
-          { label: 'Avg CPU Load', value: `${avgCpu}%`, sub: 'Fleet Hardware', color: '#f0a020', icon: '⚡' },
-          { label: 'Avg Memory Allocated', value: `${avgRam}%`, sub: 'Fleet RAM', color: '#a855f7', icon: '🧠' },
+          { label: 'Avg CPU Load', value: `${avgCpu}%`, sub: `${cpuSamples.length} Stored`, color: '#f0a020', icon: '⚡' },
+          { label: 'Avg Memory Allocated', value: `${avgRam}%`, sub: `${ramSamples.length} / ${diskSamples.length} RAM/Disk`, color: '#a855f7', icon: '🧠' },
         ].map((k) => (
           <motion.div key={k.label} variants={itm}>
             <div className="card">
@@ -480,7 +415,7 @@ export default function Dashboard() {
           <MeshTexture color="#4d9bff" cx="90%" cy="20%" opacity={0.07} />
           <div className="card-body">
             <CardHeader
-              title="Device Hardware Telemetry"
+              title="Devices & Stored Metrics"
               action={() => navigate('/inventory')}
               actionLabel="Manage Inventory →"
             />
@@ -504,8 +439,8 @@ export default function Dashboard() {
               ))}
             </div>
 
-            <div className="grid gap-[8px] px-[7px] pb-[7px] mb-[3px]" style={{ gridTemplateColumns: '1.2fr 110px 96px 1fr 1fr 1fr', borderBottom: '1px solid rgba(255,255,255,0.06)' }}>
-              {['Hostname', 'IP Address', 'Status', 'CPU %', 'RAM %', 'Disk %'].map((h) => (
+            <div className="grid gap-[8px] px-[7px] pb-[7px] mb-[3px]" style={{ gridTemplateColumns: '1.2fr 105px 88px 0.85fr 0.85fr 0.85fr 72px', borderBottom: '1px solid rgba(255,255,255,0.06)' }}>
+              {['Hostname', 'IP Address', 'Status', 'CPU %', 'RAM %', 'Disk %', 'Ping'].map((h) => (
                 <div key={h} className="th">{h}</div>
               ))}
             </div>
@@ -523,12 +458,13 @@ export default function Dashboard() {
                 const cpuVal = n.cpu ?? 0;
                 const ramVal = n.ram ?? 0;
                 const diskVal = n.disk ?? 0;
+                const isPinging = pingingHost === n.name;
 
                 return (
                   <div
                     key={n.id || n.name}
                     className="grid items-center gap-[8px] px-[7px] py-[7px] rounded-[7px] border border-transparent hover:bg-white/[0.02]"
-                    style={{ gridTemplateColumns: '1.2fr 110px 96px 1fr 1fr 1fr' }}
+                    style={{ gridTemplateColumns: '1.2fr 105px 88px 0.85fr 0.85fr 0.85fr 72px' }}
                   >
                     <div className="flex items-center gap-[7px]">
                       <StatusDot status={n.status} />
@@ -564,6 +500,25 @@ export default function Dashboard() {
                         {n.disk !== null ? `${n.disk}%` : '—'}
                       </div>
                       <ProgressBar value={diskVal} height={3} />
+                    </div>
+
+                    <div>
+                      <button
+                        onClick={() => runReachabilityCheck(n.name)}
+                        disabled={isPinging || checkingAll}
+                        style={{
+                          padding: '3px 8px',
+                          borderRadius: 6,
+                          border: '1px solid rgba(77,155,255,0.35)',
+                          background: 'rgba(77,155,255,0.12)',
+                          color: '#60a5fa',
+                          fontSize: 10,
+                          fontWeight: 600,
+                          cursor: isPinging || checkingAll ? 'not-allowed' : 'pointer',
+                        }}
+                      >
+                        {isPinging ? '...' : 'Ping'}
+                      </button>
                     </div>
                   </div>
                 );
@@ -601,13 +556,13 @@ export default function Dashboard() {
               <GaugeRing value={avgCpu} size={92} color="#4d9bff" label={`${avgCpu}`} sublabel="% CPU" delay={200} />
               <div style={{ fontSize: 12, fontWeight: 600, color: '#efefed', marginTop: 10 }}>Average Fleet Load</div>
               <div style={{ fontSize: 10.5, color: 'rgba(255,255,255,0.4)', marginTop: 2 }}>
-                {onlineNodes} Online / {totalNodes} Total ({tasks.length} Queued/Running, {activity.length} Logged)
+                {onlineNodes} Online / {totalNodes} Total ({tasks.length} Active, {activity.length} Logged)
               </div>
             </div>
             <div style={{ borderTop: '1px solid rgba(255,255,255,0.05)', paddingTop: 10 }}>
               <div className="flex justify-between" style={{ fontSize: 10.5 }}>
-                <span style={{ color: 'rgba(255,255,255,0.4)' }}>Database Sync</span>
-                <span style={{ fontWeight: 600, color: '#34d399' }}>Supabase Polling</span>
+                <span style={{ color: 'rgba(255,255,255,0.4)' }}>Reachability Mode</span>
+                <span style={{ fontWeight: 600, color: '#34d399' }}>Direct Ping / win_ping</span>
               </div>
             </div>
           </div>
@@ -618,7 +573,7 @@ export default function Dashboard() {
         <motion.div variants={itm} className="card">
           <MeshTexture color="#a855f7" cx="90%" cy="20%" opacity={0.05} />
           <div className="card-body">
-            <CardHeader title="Recent Jobs & Offline Queue" action={() => navigate('/users')} actionLabel="Open Tasks →" />
+            <CardHeader title="Recent Jobs" action={() => navigate('/users')} actionLabel="Open Tasks →" />
 
             <div className="grid gap-[8px] px-[7px] pb-[7px] mb-[3px]" style={{ gridTemplateColumns: '100px 0.9fr 1fr 1.3fr 110px 100px', borderBottom: '1px solid rgba(255,255,255,0.06)' }}>
               {['Job ID', 'Domain', 'Action', 'Target Devices', 'Status', 'Created'].map((h) => (
@@ -628,7 +583,7 @@ export default function Dashboard() {
 
             {jobs.length === 0 ? (
               <div style={{ padding: '20px 0', textAlign: 'center', fontSize: 11.5, color: 'rgba(255,255,255,0.3)' }}>
-                No jobs logged in public.jobs yet.
+                No non-telemetry jobs logged in public.jobs yet.
               </div>
             ) : (
               jobs.map((j, idx) => (
