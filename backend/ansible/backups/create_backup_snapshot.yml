@@ -1,0 +1,123 @@
+---
+# Create a versioned backup snapshot of one machine and pull it into the Syntrix vault.
+# Idempotent: it only READS the target (everything it writes lives under its temp
+# directory and is removed again, even on failure).
+#
+# Variables (passed by routers/backups.py):
+#   target_hosts            inventory hostname
+#   backup_os               "linux" | "windows"                      (devices.os_type)
+#   snapshot_id             short unique id for this run
+#   resolved_paths          [{path, type: file|folder}] - the user's paths OR the OS default list
+#   exclude_patterns        ["node_modules", ".git", "*.tmp", ...]   (matched per path component)
+#   include_system_settings true/false
+#   system_files            OS default system files/folders copied into system_settings/fs
+#   vault_staging           controller directory the archive + manifest are fetched into
+#
+# Linux   (SSH, become=sudo from ansible.cfg): -> /tmp/syntrix_snap_<id>.tar.gz
+# Windows (WinRM, become=false)               -> %TEMP%\syntrix_snap_<id>.zip
+- name: Syntrix - create backup snapshot
+  hosts: "{{ target_hosts }}"
+  gather_facts: false
+  vars:
+    include_system_settings: true
+    system_files: []
+    exclude_patterns: []
+  tasks:
+    - name: Guard - required variables
+      ansible.builtin.assert:
+        that:
+          - snapshot_id is defined
+          - backup_os in ['linux', 'windows']
+          - resolved_paths is defined
+          - vault_staging is defined
+        fail_msg: "snapshot_id, backup_os, resolved_paths and vault_staging are required."
+        quiet: true
+
+    # ------------------------------------------------------------------ Linux
+    - name: Linux snapshot
+      when: backup_os == 'linux'
+      block:
+        - name: "[1/5] Resolve the account whose home directory is backed up"
+          ansible.builtin.shell: 'getent passwd "{{ ansible_user | default("root", true) }}" | cut -d: -f6'
+          register: snap_home
+          changed_when: false
+
+        - name: "[2/5] Write snapshot parameters"
+          ansible.builtin.copy:
+            dest: "/tmp/syntrix_snap_{{ snapshot_id }}.params.json"
+            mode: "0600"
+            content: "{{ {'snapshot_id': snapshot_id, 'home': (snap_home.stdout | trim) or '/root', 'resolved_paths': resolved_paths, 'exclude_patterns': exclude_patterns, 'include_system_settings': include_system_settings | bool, 'system_files': system_files} | to_json }}"
+
+        - name: "[3/5] Collect files + settings, hash them, build the archive"
+          ansible.builtin.script:
+            cmd: "snapshot_linux.py /tmp/syntrix_snap_{{ snapshot_id }}.params.json"
+            executable: python3
+          register: snap_run
+          changed_when: false
+
+        - name: "[4/5] Pull archive + manifest into the Syntrix vault"
+          ansible.builtin.fetch:
+            src: "{{ item }}"
+            dest: "{{ vault_staging }}/"
+            flat: true
+            validate_checksum: true
+          loop:
+            - "/tmp/syntrix_snap_{{ snapshot_id }}.tar.gz"
+            - "/tmp/syntrix_snap_{{ snapshot_id }}.manifest.json"
+
+        - name: Snapshot summary
+          ansible.builtin.debug:
+            msg: "{{ snap_run.stdout_lines }}"
+      always:
+        - name: "[5/5] Clean up temporary files on the target"
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - "/tmp/syntrix_snap_{{ snapshot_id }}.params.json"
+            - "/tmp/syntrix_snap_{{ snapshot_id }}.tar.gz"
+            - "/tmp/syntrix_snap_{{ snapshot_id }}.manifest.json"
+            - "/tmp/syntrix_snap_{{ snapshot_id }}"
+
+    # ---------------------------------------------------------------- Windows
+    - name: Windows snapshot
+      when: backup_os == 'windows'
+      become: false
+      block:
+        - name: "[1/5] Locate the temp directory"
+          ansible.windows.win_shell: Write-Output $env:TEMP
+          register: snap_tmp
+          changed_when: false
+
+        - name: "[2/5] Write snapshot parameters"
+          ansible.windows.win_copy:
+            dest: "{{ snap_tmp.stdout | trim }}\\syntrix_snap_{{ snapshot_id }}.params.json"
+            content: "{{ {'snapshot_id': snapshot_id, 'resolved_paths': resolved_paths, 'exclude_patterns': exclude_patterns, 'include_system_settings': include_system_settings | bool, 'system_files': system_files} | to_json }}"
+
+        - name: "[3/5] Collect files + settings, hash them, build the zip"
+          ansible.builtin.script:
+            cmd: "snapshot_windows.ps1 \"{{ snap_tmp.stdout | trim }}\\syntrix_snap_{{ snapshot_id }}.params.json\""
+          register: snap_run
+          changed_when: false
+
+        - name: "[4/5] Pull archive + manifest into the Syntrix vault"
+          ansible.builtin.fetch:
+            src: "{{ snap_tmp.stdout | trim }}\\syntrix_snap_{{ snapshot_id }}{{ item }}"
+            dest: "{{ vault_staging }}/"
+            flat: true
+          loop:
+            - ".zip"
+            - ".manifest.json"
+
+        - name: Snapshot summary
+          ansible.builtin.debug:
+            msg: "{{ snap_run.stdout_lines }}"
+      always:
+        - name: "[5/5] Clean up temporary files on the target"
+          ansible.windows.win_file:
+            path: "{{ snap_tmp.stdout | default('C:\\Windows\\Temp') | trim }}\\syntrix_snap_{{ snapshot_id }}{{ item }}"
+            state: absent
+          loop:
+            - ".params.json"
+            - ".zip"
+            - ".manifest.json"

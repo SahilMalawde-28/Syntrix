@@ -1,18 +1,14 @@
-"""
+﻿"""
 Syntrix Cloud — Central Backend
 
-- Polls Supabase `jobs` for `pending` rows, prioritizing non-telemetry jobs
-  ahead of telemetry jobs.
-- Runs main jobs sequentially (`MAX_CONCURRENT_JOBS = 1` by default) so jobs do
-  not pile up in `running` and slow down commands like `user list`.
-- For `telemetry` jobs:
-  - Never marks offline hosts `queued_offline` or writes `queued_offline`
-    rows into `job_host_status`.
-  - Never marks a telemetry job `partial` (completes as `completed`, or
-    `failed` only on error).
-  - Keeps `is_online` consistent with live reachability / metrics and drains
-    deduplicated `queued_offline` tasks sequentially for hosts that come
-    back online.
+- Polls Supabase `jobs` for `pending` non-reachability jobs and runs them
+  sequentially (`MAX_CONCURRENT_JOBS = 1` by default).
+- Runs a background reachability loop (`win_ping` for Windows, `ping` for
+  Linux) on the backend/Docker container itself so `devices.is_online` and
+  `last_seen` stay current without manual frontend clicks.
+- Replays any `job_host_status` rows stuck in `queued_offline` whenever the
+  target host is confirmed online (both via background checks and manual
+  `/api/reachability/check` pings) and re-finalizes the parent job.
 
 Run standalone:
     uvicorn server:app --host 0.0.0.0 --port 8080
@@ -20,13 +16,16 @@ Run standalone:
 
 import asyncio
 import configparser
+import inspect
 import json
 import logging
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
@@ -34,6 +33,7 @@ from typing import Any
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 from supabase import Client, create_client
 
 load_dotenv()
@@ -45,8 +45,9 @@ AUTOMATION_ROOT = os.environ.get("AUTOMATION_ROOT", "/app")
 PYTHON_BIN = os.environ.get("AUTOMATION_PYTHON_BIN", "python3")
 
 POLL_INTERVAL_SECONDS = float(os.environ.get("POLL_INTERVAL_SECONDS", "15"))
-RETRY_INTERVAL_SECONDS = float(os.environ.get("RETRY_INTERVAL_SECONDS", "120"))
+REACHABILITY_INTERVAL_SECONDS = float(os.environ.get("REACHABILITY_INTERVAL_SECONDS", "45"))
 JOB_TIMEOUT_SECONDS = float(os.environ.get("JOB_TIMEOUT_SECONDS", "1800"))
+PING_TIMEOUT_SECONDS = float(os.environ.get("PING_TIMEOUT_SECONDS", "10"))
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "1"))
 HOST_WORKERS = int(os.environ.get("HOST_WORKERS", "6"))
 
@@ -57,32 +58,114 @@ logging.basicConfig(
 log = logging.getLogger("syntrix-backend")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+_db_lock = threading.Lock()
 
 sys.path.insert(0, AUTOMATION_ROOT)
 
-from utils.csv_store import ping_host  # noqa: E402
 import deployment_runner  # noqa: E402
+from routers import remote_access  # noqa: E402
+
+
+def _noop_ping(*args: Any, **kwargs: Any) -> bool:
+    return False
 
 
 def _noop_rebuild_hosts_ini(*args: Any, **kwargs: Any) -> None:
     return None
 
 
-deployment_runner.configure(
-    supabase, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, ping_host, _noop_rebuild_hosts_ini
+def _probe_device_reachable(ip_or_host: str, os_type: str = "linux", timeout: float = 3.0) -> bool:
+    target = str(ip_or_host or "").strip()
+    if not target:
+        return False
+    if target.lower() in {"wsl_local", "win_local", "localhost", "127.0.0.1"}:
+        return True
+    ports = [5985, 5986] if str(os_type or "").strip().lower() == "windows" else [22]
+    for port in ports:
+        try:
+            with socket.create_connection((target, port), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _call_configure(fn: Any, candidates_by_name: dict[str, Any], fallback_positional: list[Any]) -> None:
+    sig = inspect.signature(fn)
+    params = [
+        p for p in sig.parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_var_positional = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+
+    args: list[Any] = []
+    for idx, param in enumerate(params):
+        if param.name in candidates_by_name:
+            args.append(candidates_by_name[param.name])
+        elif idx < len(fallback_positional):
+            args.append(fallback_positional[idx])
+        elif param.default is not inspect.Parameter.empty:
+            break
+        else:
+            args.append(None)
+
+    if has_var_positional and len(args) < len(fallback_positional):
+        args.extend(fallback_positional[len(args):])
+
+    fn(*args)
+
+
+_call_configure(
+    deployment_runner.configure,
+    {
+        "sb": supabase,
+        "supabase": supabase,
+        "client": supabase,
+        "supabase_url": SUPABASE_URL,
+        "url": SUPABASE_URL,
+        "service_key": SUPABASE_SERVICE_ROLE_KEY,
+        "supabase_key": SUPABASE_SERVICE_ROLE_KEY,
+        "ping_host": _noop_ping,
+        "ping": _noop_ping,
+        "rebuild_hosts_ini": _noop_rebuild_hosts_ini,
+        "rebuild_ini": _noop_rebuild_hosts_ini,
+    },
+    [supabase, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, _noop_ping, _noop_rebuild_hosts_ini],
 )
 
-from routers import remote_access  # noqa: E402
+_call_configure(
+    remote_access.configure,
+    {
+        "sb": supabase,
+        "supabase": supabase,
+        "client": supabase,
+        "ping_host": _noop_ping,
+        "ping": _noop_ping,
+        "rebuild_hosts_ini": _noop_rebuild_hosts_ini,
+        "rebuild_ini": _noop_rebuild_hosts_ini,
+    },
+    [supabase, _noop_ping, _noop_rebuild_hosts_ini],
+)
 
-remote_access.configure(supabase, ping_host, _noop_rebuild_hosts_ini)
+from routers import backups  # noqa: E402
+
+_call_configure(
+    backups.configure,
+    {
+        "sb": supabase,
+        "supabase": supabase,
+        "client": supabase,
+        "ping_host": _probe_device_reachable,
+        "ping": _probe_device_reachable,
+    },
+    [supabase, _probe_device_reachable],
+)
 
 _poll_now = asyncio.Event()
 _job_lock = asyncio.Lock()
-_recovery_lock = asyncio.Lock()
 
 KNOWN_DOMAIN_FLAGS: dict[str, list[str]] = {
     "user": ["target", "username", "group", "command", "password", "password_hash"],
-    "telemetry": ["target", "process_name"],
     "monitor": ["target", "process_name"],
     "provision": [
         "target", "username", "group", "hostname", "dns_server",
@@ -216,7 +299,8 @@ def build_cli_args_for_host(job: dict[str, Any], hostname: str) -> list[str]:
 
 
 def _get_all_known_devices() -> list[dict[str, Any]]:
-    db_devices = (supabase.table("devices").select("*").execute().data) or []
+    with _db_lock:
+        db_devices = (supabase.table("devices").select("*").execute().data) or []
     db_by_host = {str(d.get("hostname") or "").strip(): d for d in db_devices if d.get("hostname")}
 
     ini_hosts = parse_hosts_ini()
@@ -316,7 +400,60 @@ def _extract_metric(text: str, patterns: list[str]) -> float | None:
     return None
 
 
-def _parse_telemetry_metrics(raw_output: str, hostname: str) -> dict[str, float | None]:
+def _iter_json_objects(raw_output: str) -> list[dict[str, Any]]:
+    decoder = json.JSONDecoder()
+    objects: list[dict[str, Any]] = []
+    idx = 0
+    length = len(raw_output)
+    while idx < length:
+        brace_idx = raw_output.find("{", idx)
+        if brace_idx == -1:
+            break
+        try:
+            obj, next_idx = decoder.raw_decode(raw_output, brace_idx)
+            if isinstance(obj, dict):
+                objects.append(obj)
+            idx = next_idx
+        except json.JSONDecodeError:
+            idx = brace_idx + 1
+    return objects
+
+
+def _parse_windows_table_metrics(unescaped: str) -> dict[str, float | None]:
+    ram_pct: float | None = None
+    disk_pct: float | None = None
+
+    mem_match = re.search(
+        r"TotalPhys_MB\s+FreePhys_MB\s*\n[-]+\s+[-]+\s*\n\s*([0-9]+(?:\.[0-9]+)?)\s+([0-9]+(?:\.[0-9]+)?)",
+        unescaped,
+        flags=re.IGNORECASE,
+    )
+    if mem_match:
+        try:
+            total_mb = float(mem_match.group(1))
+            free_mb = float(mem_match.group(2))
+            if total_mb > 0:
+                ram_pct = round(max(0.0, min(100.0, ((total_mb - free_mb) / total_mb) * 100.0)), 1)
+        except ValueError:
+            pass
+
+    disk_match = re.search(
+        r"(?m)^\s*\"?C\"?\s*(?:,\s*\n|\s+)[^\n0-9-]*?([0-9]+(?:\.[0-9]+)?)\s*(?:,\s*\n|\s+)([0-9]+(?:\.[0-9]+)?)",
+        unescaped,
+    )
+    if disk_match:
+        try:
+            size_gb = float(disk_match.group(1))
+            free_gb = float(disk_match.group(2))
+            if size_gb > 0:
+                disk_pct = round(max(0.0, min(100.0, ((size_gb - free_gb) / size_gb) * 100.0)), 1)
+        except ValueError:
+            pass
+
+    return {"ram_percent": ram_pct, "disk_percent": disk_pct}
+
+
+def _parse_metrics(raw_output: str, hostname: str) -> dict[str, float | None]:
     cpu: float | None = None
     ram: float | None = None
     disk: float | None = None
@@ -329,47 +466,29 @@ def _parse_telemetry_metrics(raw_output: str, hostname: str) -> dict[str, float 
         .replace('\\"', '"')
     )
 
-    telemetry_match = re.search(
-        r"SYNTRIX_TELEMETRY\b([^\n]*)",
-        unescaped,
-        flags=re.IGNORECASE,
-    )
-    if telemetry_match:
-        kv_str = telemetry_match.group(1)
-        m_cpu = re.search(r"\bcpu=([0-9]+(?:\.[0-9]+)?)", kv_str, flags=re.IGNORECASE)
-        m_ram = re.search(r"\b(?:ram|mem|memory)=([0-9]+(?:\.[0-9]+)?)", kv_str, flags=re.IGNORECASE)
-        m_disk = re.search(r"\bdisk=([0-9]+(?:\.[0-9]+)?)", kv_str, flags=re.IGNORECASE)
-        if m_cpu:
-            cpu = round(float(m_cpu.group(1)), 1)
-        if m_ram:
-            ram = round(float(m_ram.group(1)), 1)
-        if m_disk:
-            disk = round(float(m_disk.group(1)), 1)
-
-    first_brace = raw_output.find("{")
-    last_brace = raw_output.rfind("}")
-    if first_brace != -1 and last_brace > first_brace:
-        try:
-            payload = json.loads(raw_output[first_brace : last_brace + 1])
-            host_obj = (payload.get("hosts") or {}).get(hostname) or payload
-            if isinstance(host_obj, dict):
-                if cpu is None:
-                    for key in ("cpu_percent", "cpu", "cpu_usage"):
-                        if host_obj.get(key) is not None:
-                            cpu = round(float(host_obj[key]), 1)
-                            break
-                if ram is None:
-                    for key in ("ram_percent", "ram", "memory_percent", "mem_percent", "memory"):
-                        if host_obj.get(key) is not None:
-                            ram = round(float(host_obj[key]), 1)
-                            break
-                if disk is None:
-                    for key in ("disk_percent", "disk", "disk_usage"):
-                        if host_obj.get(key) is not None:
-                            disk = round(float(host_obj[key]), 1)
-                            break
-        except Exception:
-            pass
+    for payload in _iter_json_objects(raw_output):
+        host_obj = (payload.get("hosts") or {}).get(hostname)
+        if not isinstance(host_obj, dict):
+            for n in payload.get("nodes") or []:
+                if isinstance(n, dict) and str(n.get("name") or "").strip() == hostname:
+                    host_obj = n
+                    break
+        if isinstance(host_obj, dict):
+            if cpu is None:
+                for key in ("cpu_percent", "cpu", "cpu_usage"):
+                    if host_obj.get(key) is not None:
+                        cpu = round(float(host_obj[key]), 1)
+                        break
+            if ram is None:
+                for key in ("ram_percent", "ram", "memory_percent", "mem_percent", "memory"):
+                    if host_obj.get(key) is not None:
+                        ram = round(float(host_obj[key]), 1)
+                        break
+            if disk is None:
+                for key in ("disk_percent", "disk", "disk_usage"):
+                    if host_obj.get(key) is not None:
+                        disk = round(float(host_obj[key]), 1)
+                        break
 
     if cpu is None:
         cpu = _extract_metric(
@@ -397,18 +516,22 @@ def _parse_telemetry_metrics(raw_output: str, hostname: str) -> dict[str, float 
             ],
         )
 
+    if ram is None or disk is None:
+        win_metrics = _parse_windows_table_metrics(unescaped)
+        if ram is None and win_metrics["ram_percent"] is not None:
+            ram = win_metrics["ram_percent"]
+        if disk is None and win_metrics["disk_percent"] is not None:
+            disk = win_metrics["disk_percent"]
+
     return {"cpu_percent": cpu, "ram_percent": ram, "disk_percent": disk}
 
 
-def _update_device_state(
+def _update_device_online_state(
     device: dict[str, Any],
     is_online: bool,
     metrics: dict[str, float | None] | None = None,
-) -> None:
+) -> dict[str, Any]:
     hostname = str(device.get("hostname") or "").strip()
-    if not hostname:
-        return
-
     ip_address = str(device.get("ip_address") or "").strip()
     effective_online = True if is_local_pseudo_host(hostname, ip_address) else bool(is_online)
 
@@ -416,9 +539,8 @@ def _update_device_state(
     payload: dict[str, Any] = {
         "hostname": hostname,
         "is_online": effective_online,
+        "last_seen": now_iso,
     }
-    if effective_online:
-        payload["last_seen"] = now_iso
     if ip_address:
         payload["ip_address"] = ip_address
     if device.get("os_type"):
@@ -434,315 +556,279 @@ def _update_device_state(
         if metrics.get("disk_percent") is not None:
             payload["disk_percent"] = metrics["disk_percent"]
 
-    if device.get("id"):
-        supabase.table("devices").update(payload).eq("id", device["id"]).execute()
-    else:
-        existing = supabase.table("devices").select("id").eq("hostname", hostname).execute().data or []
-        if existing:
-            supabase.table("devices").update(payload).eq("hostname", hostname).execute()
+    with _db_lock:
+        if device.get("id"):
+            supabase.table("devices").update(payload).eq("id", device["id"]).execute()
         else:
-            supabase.table("devices").insert(payload).execute()
+            existing = supabase.table("devices").select("id").eq("hostname", hostname).execute().data or []
+            if existing:
+                supabase.table("devices").update(payload).eq("hostname", hostname).execute()
+            else:
+                supabase.table("devices").insert(payload).execute()
 
-
-def _job_signature(job: dict[str, Any]) -> str:
-    params_clean = {
-        k: v for k, v in (job.get("params") or {}).items() if k != "target"
+    return {
+        "hostname": hostname,
+        "ip_address": ip_address,
+        "is_online": effective_online,
+        "last_seen": now_iso,
     }
-    return json.dumps(
-        {
-            "domain": job.get("domain"),
-            "action": job.get("action"),
-            "command": job.get("command"),
-            "params": params_clean,
-        },
-        sort_keys=True,
-        default=str,
-    )
 
 
-async def drain_queued_offline_for_online_hosts(newly_online_hosts: list[str]) -> None:
-    """
-    When a telemetry sweep confirms hosts are online, fetch `queued_offline`
-    rows for those hosts, merge duplicate identical tasks, and run them one
-    by one per host.
-    """
-    unique_hosts = [h.strip() for h in dict.fromkeys(newly_online_hosts) if h and h.strip()]
-    if not unique_hosts:
-        return
+async def _probe_single_host(dev: dict[str, Any], timeout: float = PING_TIMEOUT_SECONDS) -> tuple[str, bool]:
+    hostname = str(dev.get("hostname") or "").strip()
+    ip_address = str(dev.get("ip_address") or "").strip()
+    os_type = str(dev.get("os_type") or "linux").strip().lower()
 
-    async with _recovery_lock:
-        queued_rows = (
-            supabase.table("job_host_status")
-            .select("*")
-            .eq("status", "queued_offline")
-            .in_("hostname", unique_hosts)
-            .order("updated_at")
-            .execute()
-            .data
-            or []
-        )
-        if not queued_rows:
-            return
+    if is_local_pseudo_host(hostname, ip_address):
+        return hostname, True
 
-        job_ids = list({r["job_id"] for r in queued_rows if r.get("job_id")})
-        jobs_resp = supabase.table("jobs").select("*").in_("id", job_ids).execute().data or []
-        jobs_by_id = {j["id"]: j for j in jobs_resp}
+    module_name = "win_ping" if os_type == "windows" else "ping"
+    cmd = [
+        "ansible",
+        "-i",
+        os.path.join(AUTOMATION_ROOT, "inventory", "hosts.ini"),
+        hostname,
+        "-m",
+        module_name,
+    ]
 
-        by_host: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
-        for row in queued_rows:
-            job = jobs_by_id.get(row["job_id"])
-            if not job or str(job.get("domain") or "").strip().lower() == "telemetry":
-                continue
-            by_host.setdefault(row["hostname"], []).append((row, job))
+    def _run_probe() -> bool:
+        try:
+            res = subprocess.run(
+                cmd,
+                cwd=AUTOMATION_ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=timeout,
+            )
+            out = res.stdout.decode(errors="replace").lower()
+            return res.returncode == 0 and ("pong" in out or "success" in out)
+        except Exception:
+            return False
 
-        for hostname, items in by_host.items():
-            seen_sigs: set[str] = set()
-            merged_items: list[tuple[dict[str, Any], dict[str, Any]]] = []
-            duplicate_rows: list[dict[str, Any]] = []
-
-            for row, job in items:
-                sig = _job_signature(job)
-                if sig in seen_sigs:
-                    duplicate_rows.append(row)
-                else:
-                    seen_sigs.add(sig)
-                    merged_items.append((row, job))
-
-            for dup_row in duplicate_rows:
-                supabase.table("job_host_status").update(
-                    {
-                        "status": "skipped",
-                        "output": "Merged with an identical queued task on this device.",
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                ).eq("id", dup_row["id"]).execute()
-                _finalize_job_status(dup_row["job_id"], is_telemetry=False)
-
-            for row, job in merged_items:
-                cli_args = build_cli_args_for_host(job, hostname)
-                log.info("Draining queued_offline task %s on %s", job["id"], hostname)
-                output_log, exit_code = await asyncio.to_thread(_execute_subprocess, cli_args, JOB_TIMEOUT_SECONDS)
-                status = "success" if exit_code == 0 else "failed"
-
-                supabase.table("job_host_status").update(
-                    {
-                        "status": status,
-                        "output": output_log,
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                ).eq("id", row["id"]).execute()
-                _finalize_job_status(job["id"], is_telemetry=False)
+    ok = await asyncio.to_thread(_run_probe)
+    return hostname, ok
 
 
-async def run_hosts_ini_telemetry_job(job: dict[str, Any]) -> None:
-    """
-    Run telemetry check across target hosts, mark online/offline in `devices`
-    only after sweep completes without empty-output false offline flips, never
-    add offline hosts to `queued_offline` or `job_host_status`, never mark
-    the telemetry job `partial`, and drain any `queued_offline` tasks for
-    hosts that came online.
-    """
-    job_id = job["id"]
-    raw_target = str(job.get("target") or "all").strip()
-    targets = await asyncio.to_thread(resolve_target_devices, raw_target)
+def _classify_host_execution(output_log: str, exit_code: int) -> str:
+    lowered = (output_log or "").lower()
+    if "queued_offline" in lowered or "device is offline" in lowered or "device unreachable" in lowered:
+        return "queued_offline"
+    return "success" if exit_code == 0 else "failed"
 
-    if not targets:
-        supabase.table("jobs").update(
-            {
-                "status": "completed",
-                "output_log": "No hosts found in inventory/hosts.ini or devices table.",
-                "exit_code": 0,
-                "finished_at": datetime.now(timezone.utc).isoformat(),
-            }
-        ).eq("id", job_id).execute()
-        return
 
-    sem = asyncio.Semaphore(HOST_WORKERS)
-    results_by_host: dict[str, dict[str, Any]] = {}
-
-    async def _check_one(dev: dict[str, Any]) -> None:
-        hostname = str(dev.get("hostname") or "").strip()
-        ip_address = str(dev.get("ip_address") or "").strip()
-        prev_online = bool(dev.get("is_online"))
-        is_local = is_local_pseudo_host(hostname, ip_address)
-
-        async with sem:
-            cli_args = [
-                os.path.join(AUTOMATION_ROOT, "main.py"),
-                "telemetry",
-                "get-stats",
-                "--target",
-                hostname,
-            ]
-            output_log, rc = await asyncio.to_thread(_execute_subprocess, cli_args, 60.0)
-            metrics = _parse_telemetry_metrics(output_log, hostname)
-
-            has_any_data = bool(output_log.strip()) or any(v is not None for v in metrics.values())
-            is_online_now = True if (is_local or rc == 0 or has_any_data or prev_online) else False
-
-            results_by_host[hostname] = {
-                "dev": dev,
-                "reachable": is_online_now,
-                "metrics": metrics,
-                "output": output_log,
-            }
-
-    await asyncio.gather(*[_check_one(t) for t in targets])
-
-    newly_online_hosts: list[str] = []
-    online_count = 0
-    offline_count = 0
-    log_sections: list[str] = []
-
-    for dev in targets:
-        hostname = str(dev.get("hostname") or "").strip()
-        res = results_by_host.get(hostname)
-        if not res:
-            continue
-
-        is_online_now = bool(res["reachable"])
-        prev_online = bool(dev.get("is_online"))
-
-        await asyncio.to_thread(_update_device_state, dev, is_online_now, res.get("metrics"))
-
-        if is_online_now:
-            online_count += 1
-            if not prev_online:
-                newly_online_hosts.append(hostname)
-            supabase.table("job_host_status").upsert(
-                {
-                    "job_id": job_id,
-                    "hostname": hostname,
-                    "status": "online",
-                    "output": res.get("output") or "Host online",
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                },
-                on_conflict="job_id,hostname",
-            ).execute()
-            log_sections.append(f"=== {hostname} [online] ===\n{res.get('output') or 'OK'}")
+def _persist_host_result(
+    job_id: str,
+    hostname: str,
+    status: str,
+    output_log: str,
+    metrics: dict[str, float | None],
+    fallback_online: bool,
+) -> None:
+    with _db_lock:
+        rows = supabase.table("devices").select("is_online").eq("hostname", hostname).limit(1).execute().data or []
+        if rows and rows[0].get("is_online") is not None:
+            current_online = bool(rows[0]["is_online"])
         else:
-            offline_count += 1
-            log_sections.append(f"=== {hostname} [offline] ===")
+            current_online = bool(fallback_online)
 
-    supabase.table("jobs").update(
-        {
-            "status": "completed",
-            "output_log": f"Telemetry sweep complete: {online_count} online, {offline_count} offline.\n\n" + "\n\n".join(log_sections),
-            "exit_code": 0,
-            "finished_at": datetime.now(timezone.utc).isoformat(),
+        dev_update: dict[str, Any] = {
+            "is_online": True if status == "success" else (False if status == "queued_offline" else current_online),
+            "last_seen": datetime.now(timezone.utc).isoformat(),
         }
-    ).eq("id", job_id).execute()
-
-    if newly_online_hosts:
-        await drain_queued_offline_for_online_hosts(newly_online_hosts)
-
-
-async def _dispatch_host(job: dict[str, Any], device: dict[str, Any]) -> None:
-    job_id = job["id"]
-    hostname = str(device.get("hostname", "")).strip()
-    ip_address = str(device.get("ip_address", "")).strip()
-    is_local = is_local_pseudo_host(hostname, ip_address)
-    is_online = True if is_local else bool(device.get("is_online"))
-    is_telemetry = str(job.get("domain") or "").strip().lower() == "telemetry"
-
-    if not is_online:
-        if is_telemetry:
-            return
+        if metrics["cpu_percent"] is not None:
+            dev_update["cpu_percent"] = metrics["cpu_percent"]
+        if metrics["ram_percent"] is not None:
+            dev_update["ram_percent"] = metrics["ram_percent"]
+        if metrics["disk_percent"] is not None:
+            dev_update["disk_percent"] = metrics["disk_percent"]
+        supabase.table("devices").update(dev_update).eq("hostname", hostname).execute()
 
         supabase.table("job_host_status").upsert(
             {
                 "job_id": job_id,
                 "hostname": hostname,
-                "status": "queued_offline",
-                "output": "Device is offline. Queued in job_host_status until telemetry marks it online.",
+                "status": status,
+                "output": output_log,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             },
             on_conflict="job_id,hostname",
         ).execute()
-        log.info("Job %s: %s offline -> queued_offline in job_host_status", job_id, hostname)
-        return
+
+
+async def _dispatch_host(job: dict[str, Any], device: dict[str, Any]) -> str:
+    job_id = job["id"]
+    hostname = str(device.get("hostname", "")).strip()
 
     cli_args = build_cli_args_for_host(job, hostname)
     log.info("Job %s -> %s [host=%s]", job_id, shlex.join([PYTHON_BIN, *cli_args]), hostname)
     output_log, exit_code = await asyncio.to_thread(_execute_subprocess, cli_args, JOB_TIMEOUT_SECONDS)
-    status = "success" if exit_code == 0 else "failed"
+    status = _classify_host_execution(output_log, exit_code)
+    metrics = _parse_metrics(output_log, hostname)
 
-    metrics = _parse_telemetry_metrics(output_log, hostname)
-    dev_update: dict[str, Any] = {
-        "is_online": True,
-        "last_seen": datetime.now(timezone.utc).isoformat(),
-    }
-    if metrics["cpu_percent"] is not None:
-        dev_update["cpu_percent"] = metrics["cpu_percent"]
-    if metrics["ram_percent"] is not None:
-        dev_update["ram_percent"] = metrics["ram_percent"]
-    if metrics["disk_percent"] is not None:
-        dev_update["disk_percent"] = metrics["disk_percent"]
-    supabase.table("devices").update(dev_update).eq("hostname", hostname).execute()
-
-    supabase.table("job_host_status").upsert(
-        {
-            "job_id": job_id,
-            "hostname": hostname,
-            "status": status,
-            "output": output_log,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        },
-        on_conflict="job_id,hostname",
-    ).execute()
-
-
-def _finalize_job_status(job_id: str, is_telemetry: bool = False) -> None:
-    rows = (
-        supabase.table("job_host_status")
-        .select("*")
-        .eq("job_id", job_id)
-        .execute()
-        .data
-        or []
+    await asyncio.to_thread(
+        _persist_host_result,
+        job_id,
+        hostname,
+        status,
+        output_log,
+        metrics,
+        bool(device.get("is_online")),
     )
-    if not rows:
-        if is_telemetry:
-            supabase.table("jobs").update(
-                {
-                    "status": "completed",
-                    "exit_code": 0,
-                    "finished_at": datetime.now(timezone.utc).isoformat(),
-                }
-            ).eq("id", job_id).execute()
-        return
+    return status
 
-    statuses = [r["status"] for r in rows]
-    if is_telemetry:
-        overall = "completed"
-    elif any(s == "failed" for s in statuses):
-        overall = "failed"
-    elif any(s == "queued_offline" for s in statuses):
-        overall = "partial"
-    else:
-        overall = "completed"
 
-    aggregated = "\n\n".join(
-        f"=== {r['hostname']} [{r['status']}] ===\n{r.get('output') or ''}"
-        for r in rows
-    )
+def _finalize_job_status(job_id: str) -> None:
+    with _db_lock:
+        rows = (
+            supabase.table("job_host_status")
+            .select("*")
+            .eq("job_id", job_id)
+            .execute()
+            .data
+            or []
+        )
+        if not rows:
+            return
 
-    update: dict[str, Any] = {
-        "status": overall,
-        "output_log": aggregated,
+        statuses = [str(r.get("status") or "").lower() for r in rows]
+        if any(s == "failed" for s in statuses):
+            overall = "failed"
+        elif any(s == "queued_offline" for s in statuses):
+            overall = "partial" if any(s == "success" for s in statuses) else "queued_offline"
+        else:
+            overall = "completed"
+
+        aggregated = "\n\n".join(
+            f"=== {r['hostname']} [{r['status']}] ===\n{r.get('output') or ''}"
+            for r in rows
+        )
+
+        supabase.table("jobs").update(
+            {
+                "status": overall,
+                "output_log": aggregated,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "exit_code": 0 if overall == "completed" else 1,
+            }
+        ).eq("id", job_id).execute()
+
+
+async def replay_queued_offline_for_hosts(online_hostnames: list[str]) -> int:
+    clean_hosts = sorted({h.strip() for h in online_hostnames if h and h.strip()})
+    if not clean_hosts:
+        return 0
+
+    async with _job_lock:
+        with _db_lock:
+            queued_rows = (
+                supabase.table("job_host_status")
+                .select("*")
+                .eq("status", "queued_offline")
+                .in_("hostname", clean_hosts)
+                .order("updated_at")
+                .execute()
+                .data
+                or []
+            )
+        if not queued_rows:
+            return 0
+
+        log.info(
+            "Found %d queued_offline host task(s) for online hosts %s — replaying now",
+            len(queued_rows),
+            ", ".join(clean_hosts),
+        )
+
+        affected_job_ids: set[str] = set()
+        replayed = 0
+
+        for row in queued_rows:
+            job_id = str(row.get("job_id") or "").strip()
+            hostname = str(row.get("hostname") or "").strip()
+            if not job_id or not hostname:
+                continue
+
+            with _db_lock:
+                job_rows = supabase.table("jobs").select("*").eq("id", job_id).limit(1).execute().data or []
+            if not job_rows:
+                continue
+            job = job_rows[0]
+
+            if str(job.get("domain") or "").strip().lower() == "deploy":
+                continue
+
+            with _db_lock:
+                supabase.table("job_host_status").update(
+                    {
+                        "status": "running",
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                ).eq("job_id", job_id).eq("hostname", hostname).execute()
+
+            await _dispatch_host(job, {"hostname": hostname, "is_online": True})
+            affected_job_ids.add(job_id)
+            replayed += 1
+
+        for jid in affected_job_ids:
+            await asyncio.to_thread(_finalize_job_status, jid)
+
+        return replayed
+
+
+async def check_reachability(target: str = "all") -> dict[str, Any]:
+    targets = await asyncio.to_thread(resolve_target_devices, target)
+    sem = asyncio.Semaphore(max(1, HOST_WORKERS))
+
+    async def _bounded_probe(dev: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        async with sem:
+            _, ok = await _probe_single_host(dev, timeout=PING_TIMEOUT_SECONDS)
+            return dev, ok
+
+    results = await asyncio.gather(*[_bounded_probe(d) for d in targets])
+    statuses: list[dict[str, Any]] = []
+    online_count = 0
+    offline_count = 0
+    online_hosts: list[str] = []
+    recovered_hosts: list[str] = []
+
+    for dev, ok in results:
+        was_online = bool(dev.get("is_online"))
+        updated = await asyncio.to_thread(_update_device_online_state, dev, ok)
+        statuses.append(updated)
+        if updated["is_online"]:
+            online_count += 1
+            if updated["hostname"]:
+                online_hosts.append(updated["hostname"])
+                if not was_online:
+                    recovered_hosts.append(updated["hostname"])
+        else:
+            offline_count += 1
+
+    replayed_count = await replay_queued_offline_for_hosts(online_hosts)
+
+    if recovered_hosts or replayed_count > 0:
+        log.info(
+            "Online hosts (%s) triggered %d queued_offline replay(s) — waking job poller",
+            ", ".join(recovered_hosts or online_hosts),
+            replayed_count,
+        )
+        _poll_now.set()
+
+    return {
+        "target": target,
+        "total": len(statuses),
+        "online": online_count,
+        "offline": offline_count,
+        "recovered_hosts": recovered_hosts,
+        "replayed_queued_jobs": replayed_count,
+        "devices": statuses,
     }
-    if overall in ("completed", "failed"):
-        update["finished_at"] = datetime.now(timezone.utc).isoformat()
-        update["exit_code"] = 0 if overall == "completed" else 1
-
-    supabase.table("jobs").update(update).eq("id", job_id).execute()
 
 
 async def run_job(job: dict[str, Any]) -> None:
     job_id = job["id"]
     domain_norm = str(job.get("domain") or "").strip().lower()
-    action_norm = str(job.get("action") or "").strip().lower()
-    is_telemetry = domain_norm == "telemetry"
 
     if domain_norm == "deploy":
         async with _job_lock:
@@ -751,37 +837,29 @@ async def run_job(job: dict[str, Any]) -> None:
 
     async with _job_lock:
         try:
-            supabase.table("jobs").update(
-                {
-                    "status": "running",
-                    "started_at": datetime.now(timezone.utc).isoformat(),
-                }
-            ).eq("id", job_id).execute()
-
-            if is_telemetry and action_norm in ("get-stats", "get_stats", ""):
-                await run_hosts_ini_telemetry_job(job)
-                return
+            with _db_lock:
+                supabase.table("jobs").update(
+                    {
+                        "status": "running",
+                        "started_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                ).eq("id", job_id).execute()
 
             devices = await asyncio.to_thread(resolve_target_devices, job.get("target") or "all")
 
             if not devices:
-                supabase.table("jobs").update(
-                    {
-                        "status": "failed" if not is_telemetry else "completed",
-                        "output_log": f"No devices matched target '{job.get('target')}'.",
-                        "exit_code": 1 if not is_telemetry else 0,
-                        "finished_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                ).eq("id", job_id).execute()
+                with _db_lock:
+                    supabase.table("jobs").update(
+                        {
+                            "status": "failed",
+                            "output_log": f"No devices matched target '{job.get('target')}'.",
+                            "exit_code": 1,
+                            "finished_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    ).eq("id", job_id).execute()
                 return
 
-            online_devices = [
-                d for d in devices
-                if bool(d.get("is_online")) or is_local_pseudo_host(str(d.get("hostname") or ""), str(d.get("ip_address") or ""))
-            ]
-            offline_devices = [d for d in devices if d not in online_devices]
-
-            if not is_telemetry:
+            with _db_lock:
                 for d in devices:
                     supabase.table("job_host_status").upsert(
                         {
@@ -792,55 +870,47 @@ async def run_job(job: dict[str, Any]) -> None:
                         on_conflict="job_id,hostname",
                     ).execute()
 
-            sem = asyncio.Semaphore(HOST_WORKERS)
+            sem = asyncio.Semaphore(max(1, HOST_WORKERS))
 
             async def _bounded_dispatch(dev: dict[str, Any]) -> None:
                 async with sem:
                     await _dispatch_host(job, dev)
 
-            await asyncio.gather(*[_bounded_dispatch(d) for d in (online_devices + offline_devices)])
-            await asyncio.to_thread(_finalize_job_status, job_id, is_telemetry)
+            await asyncio.gather(*[_bounded_dispatch(d) for d in devices])
+            await asyncio.to_thread(_finalize_job_status, job_id)
 
         except Exception as exc:
             log.exception("Job %s crashed", job_id)
-            supabase.table("jobs").update(
-                {
-                    "status": "failed",
-                    "output_log": f"Backend error: {exc}",
-                    "finished_at": datetime.now(timezone.utc).isoformat(),
-                }
-            ).eq("id", job_id).execute()
-
-
-def _select_next_prioritized_job(pending_jobs: list[dict[str, Any]]) -> dict[str, Any] | None:
-    if not pending_jobs:
-        return None
-    non_telemetry = [j for j in pending_jobs if str(j.get("domain") or "").strip().lower() != "telemetry"]
-    if non_telemetry:
-        return non_telemetry[0]
-    return pending_jobs[0]
+            with _db_lock:
+                supabase.table("jobs").update(
+                    {
+                        "status": "failed",
+                        "output_log": f"Backend error: {exc}",
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                ).eq("id", job_id).execute()
 
 
 async def poll_loop() -> None:
-    log.info(
-        "Polling Supabase jobs table every %.0fs (non-telemetry prioritized, sequential job execution)",
-        POLL_INTERVAL_SECONDS,
-    )
+    log.info("Polling Supabase jobs table every %.0fs", POLL_INTERVAL_SECONDS)
     while True:
         try:
-            pending_jobs = (
-                supabase.table("jobs")
-                .select("*")
-                .eq("status", "pending")
-                .order("created_at")
-                .limit(25)
-                .execute()
-                .data
-                or []
-            )
-            next_job = _select_next_prioritized_job(pending_jobs)
-            if next_job:
-                await run_job(next_job)
+            with _db_lock:
+                pending_jobs = (
+                    supabase.table("jobs")
+                    .select("*")
+                    .eq("status", "pending")
+                    .neq("domain", "telemetry")
+                    .order("created_at")
+                    .limit(1)
+                    .execute()
+                    .data
+                    or []
+                )
+            if pending_jobs:
+                await run_job(pending_jobs[0])
+        except asyncio.CancelledError:
+            raise
         except Exception:
             log.exception("Error while polling jobs table")
 
@@ -852,16 +922,32 @@ async def poll_loop() -> None:
             _poll_now.clear()
 
 
+async def reachability_loop() -> None:
+    log.info("Running background reachability checks every %.0fs", REACHABILITY_INTERVAL_SECONDS)
+    while True:
+        try:
+            await check_reachability("all")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Error during background reachability check")
+        await asyncio.sleep(REACHABILITY_INTERVAL_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     poll_task = asyncio.create_task(poll_loop())
+    reach_task = asyncio.create_task(reachability_loop())
     await asyncio.to_thread(deployment_runner.recover_interrupted)
     deploy_cleanup_task = asyncio.create_task(deployment_runner.cleanup_loop())
+    await asyncio.to_thread(backups.recover_interrupted)
 
-    yield
-
-    poll_task.cancel()
-    deploy_cleanup_task.cancel()
+    try:
+        yield
+    finally:
+        for task in (poll_task, reach_task, deploy_cleanup_task):
+            task.cancel()
+        await asyncio.gather(poll_task, reach_task, deploy_cleanup_task, return_exceptions=True)
 
 
 app = FastAPI(title="Syntrix Cloud Backend", lifespan=lifespan)
@@ -873,20 +959,27 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ---------------------------------------------------------------------------
-# Remote Desktop Access (REST + WebSocket tunnel to guacd)
-# ---------------------------------------------------------------------------
-
 app.include_router(remote_access.router, prefix="/api/remote-access", tags=["remote-access"])
 
+# ---------------------------------------------------------------------------
+# Versioned backups (snapshots v1, v2 ... + diff + one-click restore)
+# ---------------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# Health
-# ---------------------------------------------------------------------------
+app.include_router(backups.router, prefix="/api/backups", tags=["backups"])
+
+
+class ReachabilityRequest(BaseModel):
+    target: str = "all"
+
 
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.post("/api/reachability/check")
+async def reachability_check(payload: ReachabilityRequest) -> dict[str, Any]:
+    return await check_reachability(payload.target or "all")
 
 
 @app.post("/sync-now")
@@ -912,7 +1005,8 @@ async def inventory_preview() -> dict[str, str]:
 
 @app.post("/jobs/{job_id}/run-now")
 async def run_now(job_id: str) -> dict[str, str]:
-    job = supabase.table("jobs").select("*").eq("id", job_id).single().execute().data
+    with _db_lock:
+        job = supabase.table("jobs").select("*").eq("id", job_id).single().execute().data
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     if job["status"] != "pending":

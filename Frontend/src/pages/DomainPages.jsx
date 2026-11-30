@@ -135,7 +135,11 @@ function parseMemoryMetrics(text) {
 function parseDiskMetrics(text) {
   const out = {};
   if (!text) return out;
-  const clean = normalizeOutputText(text);
+
+  const clean = normalizeOutputText(text).replace(
+    /^(\s*[A-Z])\s*\n\s*([0-9]+(?:\.[0-9]+)?)\s+([0-9]+(?:\.[0-9]+)?)\s*$/gm,
+    '$1 $2 $3'
+  );
   const lines = clean.split('\n');
 
   for (const line of lines) {
