@@ -12,9 +12,13 @@ services:
     depends_on: [guacd]
     volumes:
       - .:/app
+      - syntrix_backups:/app/storage/backups   # persistent backup vault (versioned archives)
 
   guacd:
     image: guacamole/guacd:1.5.5
     container_name: syntrix-guacd
     restart: unless-stopped
     expose: ["4822"]
+
+volumes:
+  syntrix_backups:

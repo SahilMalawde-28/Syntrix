@@ -159,6 +159,14 @@
   .inp:focus { border-color: rgba(23,201,124,0.45); }
   .inp::placeholder { color: rgba(255,255,255,0.22); }
 
+  select.inp { color-scheme: dark; }
+  select.inp option,
+  select.inp optgroup {
+    background-color: #16171b;
+    color: #efefed;
+  }
+  select.inp option:disabled { color: rgba(255, 255, 255, 0.3); }
+
   /* ── Buttons ── */
   .btn-accent {
     display: inline-flex;

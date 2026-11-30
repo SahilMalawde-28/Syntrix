@@ -7,6 +7,7 @@ import Topbar from './components/layout/Topbar';
 
 import Dashboard from './pages/Dashboard';
 import BackupPage from './pages/BackupPage';
+import Backups from './pages/Backups';
 import InventoryPage from './pages/InventoryPage';
 import DeploymentsPage from './pages/DeploymentsPage';
 import RemoteAccess from './pages/RemoteAccess';
@@ -256,6 +257,12 @@ export default function App() {
               <Route
                 path="/remote-access"
                 element={<RemoteAccess profile={profile} />}
+              />
+
+              {/* Versioned Backups (v1, v2 ... + diff + one-click restore) */}
+              <Route
+                path="/backups"
+                element={<Backups profile={profile} />}
               />
 
               {/* Users */}
